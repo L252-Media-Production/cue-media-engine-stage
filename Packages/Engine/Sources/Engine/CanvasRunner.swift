@@ -73,17 +73,8 @@ public final class CanvasRunner: @unchecked Sendable {
             RealtimeThread.promoteCurrentThread()
             var n: UInt32 = 0
             while !stopRequested() {
-                guard lead.waitForRoom(timeoutMs: 100) else { continue }
-                if isInFlight() {
-                    Thread.sleep(forTimeInterval: 0.0005)
-                    continue
-                }
-                if renderFrame(number: n, time: Double(n) * frameDuration) {
-                    renderLoopTiming.recordFrame()
-                    n &+= 1
-                } else {
-                    Thread.sleep(forTimeInterval: 0.001)
-                }
+                let step = autoreleasepool { renderLoopIteration(lead: lead, frameNumber: &n, frameDuration: frameDuration) }
+                if case .sleep(let seconds) = step { Thread.sleep(forTimeInterval: seconds) }
             }
             finished.signal()
         }
@@ -110,7 +101,7 @@ public final class CanvasRunner: @unchecked Sendable {
                 let step = min(reportEvery, seconds - elapsed)
                 Thread.sleep(forTimeInterval: step)
                 elapsed += step
-                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(statusLines())") }
+                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(statusLines())\n\(ProcessMemory.reportLine())") }
             }
         } else {
             Thread.sleep(forTimeInterval: seconds)
@@ -122,6 +113,7 @@ public final class CanvasRunner: @unchecked Sendable {
         while Date() < deadline, isInFlight() { Thread.sleep(forTimeInterval: 0.005) }
 
         let status = statusLines(separator: "\n             ")
+        let footprint = ProcessMemory.physicalFootprint()
         for sink in sinks { sink.stop() }
         for source in sources { source.stop() }
 
@@ -134,7 +126,8 @@ public final class CanvasRunner: @unchecked Sendable {
                            gpuMeanMs: gpu.mean, gpuMaxMs: gpu.max,
                            encodeMeanMs: encode.mean, encodeMaxMs: encode.max,
                            skippedTicks: skippedFrames, videoUnderruns: sources.reduce(0) { $0 + $1.underruns },
-                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents())
+                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents(),
+                           memoryFootprint: footprint)
     }
 
     private func statusLines(separator: String = "\n") -> String {
@@ -174,6 +167,20 @@ public final class CanvasRunner: @unchecked Sendable {
     private func setStop(_ value: Bool) { lock.lock(); stopFlag = value; lock.unlock() }
     private func stopRequested() -> Bool { lock.lock(); defer { lock.unlock() }; return stopFlag }
     private func isInFlight() -> Bool { lock.lock(); defer { lock.unlock() }; return inFlight }
+
+    /// One pass of the render loop: wait for room on the lead output, then render the next frame unless
+    /// the previous one is still on the GPU. Runs inside the loop's per-iteration autorelease pool.
+    private func renderLoopIteration(lead: PacedOutputSink, frameNumber n: inout UInt32,
+                                     frameDuration: Double) -> RenderLoopStep {
+        guard lead.waitForRoom(timeoutMs: 100) else { return .next }
+        if isInFlight() { return .sleep(0.0005) }
+        if renderFrame(number: n, time: Double(n) * frameDuration) {
+            renderLoopTiming.recordFrame()
+            n &+= 1
+            return .next
+        }
+        return .sleep(0.001)
+    }
 
     private func renderFrame(number: UInt32, time: Double) -> Bool {
         let started = DispatchTime.now().uptimeNanoseconds

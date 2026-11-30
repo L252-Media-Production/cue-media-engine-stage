@@ -70,6 +70,53 @@ Setup: source `--canvas 1920x1080 --decklink 7 --depth 6` (stamps host uptime in
 - Recommended IMAG setting for now: `--depth 3 --sdi-buffer 2 --realtime`.
 - Open: occasional CPU encode spikes (13-18 ms) and late ticks up to 36 ms; needed before depth 2 / 3 frames is possible.
 
+## Render-loop autorelease leak, 2026-11-30
+
+**Symptom.** An 8-hour six-screen canvas soak on the Mac Studio (`--canvas 6000x1920 --decklink 4,5,6,0,1,2
+--depth 6 --realtime`) grew RSS in a straight line from 74 MB to 3.97 GB: about 8 MB/min, about 2.3 KB per frame,
+never levelling off. Card timing was otherwise clean.
+
+**Heap evidence (Studio, 5-minute run).** Physical footprint 317.9 MB at 60 s, 366.0 MB at 301 s. `Malloc Small`
+grew 13.1 to 52.6 MB (71K to 315K malloc nodes); IOSurface flat. `heap` at 301 s: 281,294 live
+`AGXG13XFamilyRenderContext` (one per render command encoder, about 15 per frame; `CanvasCompositor.render` makes
+13), 5,605 `MTLTextureDescriptorInternal` and 601 pages of `@autoreleasepool content`.
+
+**Root cause.** The paced render loops (`CanvasRunner`, `SpikeRunner`) and the video decode loop run on raw
+`Thread`s with `while !stopRequested() { ... }`. A raw thread drains its autorelease pool only when the thread
+exits, and there was no `autoreleasepool` anywhere in the repo, so every autoreleased Metal object (encoders and
+the render contexts behind them, descriptors) lived until the loop ended. GCD timer paths drain per event and were
+not affected.
+
+**Fix.** Every loop iteration now runs in its own `autoreleasepool` (sleeps run after it drains); the decode loop
+gets a pool per pass and per sample, and the NDI receive thread one per frame. Pacing, queue depth, real-time
+promotion and QoS are unchanged. Also: the frame-timing logger no longer keeps one Double per frame (fixed
+histogram, p99 within 0.25%), and reports print `memory     : footprint=...`.
+
+**Reproduction on the MacBook (M1 Pro, macOS 26.6).** The canvas path ran without cards via `--fake-outputs 6`
+(software paced outputs, not a model of the card). The same command as the soak, `--seconds 360 --warmup 5`:
+
+| Release build | Footprint 60 s / 300 s | Live `AGX*RenderContext` | `@autoreleasepool` pages | Malloc nodes | `MTLTextureDescriptorInternal` |
+|---|---|---|---|---|---|
+| Before (3b75305) | 295.8 / 309.2 MB (+13.4) | 0 | 26 | 21,909 | 3,694 |
+| After (feee6d0) | 303.6 / 307.7 MB (+4.1) | 0 | 12 | 14,432 | 7 |
+
+The plain build on this MacBook did **not** reproduce the encoder pile-up (a Debug build did not either); only the
+slow descriptor build-up showed. With Metal API Validation on (`MTL_DEBUG_LAYER=1`, Xcode's default when running
+a scheme) the full pattern appears, much faster because each debug encoder is 96 KB (150 s runs, samples at 40 s and 140 s):
+
+| `MTL_DEBUG_LAYER=1` | Footprint 40 s / 140 s | Live `AGX*RenderContext` | Live `MTLDebugRenderCommandEncoder` | `@autoreleasepool` pages |
+|---|---|---|---|---|
+| Before | 3.2 / 10.3 GB | 30,784 / 106,141 | 106,139 (13.0 per command buffer) | 266 / 896 |
+| After | 294 / 310 MB | 0 / 0 | 0 | 12 / 12 |
+
+Timing of the fake-outputs canvas run before / after: render loop p99 21.49 / 21.54 ms, mean 16.88 / 16.80 ms,
+gpu mean 6.84 / 6.80 ms, cpu encode mean 0.55 / 0.63 ms; 0 skipped ticks and 0 render errors in both. The max
+(1.47 s / 0.96 s) and most late frames are the pauses `vmmap` and `heap` cause while sampling.
+
+Open: why the Studio's build leaked render contexts without the debug encoders (a different driver, or a run with
+other Xcode diagnostics on) is not known. Confirm on the Studio with the 10-minute `vmmap`/`heap` check (pass: under
+10 MB growth from 60 s to 300 s, under 1,000 render contexts, under 100 pool pages), then a new long soak.
+
 ## Not yet tested
 
 - 30 fps 4K clip, SmartView judder with 25 fps content, and the loop restart seam.

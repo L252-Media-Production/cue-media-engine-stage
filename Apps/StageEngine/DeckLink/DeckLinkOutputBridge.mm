@@ -48,8 +48,10 @@ static NSError *DLMakeError(NSInteger code, NSString *message) {
 #include <atomic>
 #include <mutex>
 #include <time.h>
+#include <vector>
 #import "DeckLinkAPI.h"
 #import "DeckLinkAPI_v14_2_1.h"
+#import "DeckLinkAPI_v15_3_1.h"
 #include "OutputDiagnostics.h"
 
 /// Hardware clock and completion timestamps are read in nanoseconds.
@@ -65,6 +67,67 @@ static NSString *StringFromCF(CFStringRef s) {
 static bool SameIID(REFIID a, REFIID b) {
     return memcmp(&a, &b, sizeof(REFIID)) == 0;
 }
+
+/// A four-character code ('Hp59', '2vuy') as text, or hex if it is not printable.
+static NSString *FourCC(uint32_t code) {
+    char c[5] = {(char)(code >> 24), (char)(code >> 16), (char)(code >> 8), (char)code, 0};
+    for (int i = 0; i < 4; i++) {
+        if (c[i] < 32 || c[i] > 126) return [NSString stringWithFormat:@"0x%08X", code];
+    }
+    return [NSString stringWithUTF8String:c];
+}
+
+/// Read-only status and attribute queries for one device, for the start-up log. A 15.x driver answers
+/// the *_v15_3_1 interfaces and a 16.x driver the current ones; both are tried and every query is
+/// optional (a failed query prints "n/a", never an error).
+class DeviceQueries {
+public:
+    explicit DeviceQueries(IDeckLink *device) {
+        if (!device) return;
+        if (device->QueryInterface(IID_IDeckLinkStatus_v15_3_1, (void **)&mStatusOld) != S_OK) mStatusOld = nullptr;
+        if (!mStatusOld && device->QueryInterface(IID_IDeckLinkStatus, (void **)&mStatus) != S_OK) mStatus = nullptr;
+        if (device->QueryInterface(IID_IDeckLinkProfileAttributes_v15_3_1, (void **)&mAttrOld) != S_OK) mAttrOld = nullptr;
+        if (!mAttrOld && device->QueryInterface(IID_IDeckLinkProfileAttributes, (void **)&mAttr) != S_OK) mAttr = nullptr;
+    }
+    ~DeviceQueries() {
+        if (mStatusOld) mStatusOld->Release();
+        if (mStatus) mStatus->Release();
+        if (mAttrOld) mAttrOld->Release();
+        if (mAttr) mAttr->Release();
+    }
+    bool hasStatus() const { return mStatusOld || mStatus; }
+    bool statusInt(BMDDeckLinkStatusID id, int64_t *value) {
+        if (mStatusOld) return mStatusOld->GetInt(id, value) == S_OK;
+        if (mStatus) return mStatus->GetInt(id, value) == S_OK;
+        return false;
+    }
+    bool attributeInt(BMDDeckLinkAttributeID id, int64_t *value) {
+        if (mAttrOld) return mAttrOld->GetInt(id, value) == S_OK;
+        if (mAttr) return mAttr->GetInt(id, value) == S_OK;
+        return false;
+    }
+    NSString *statusText(BMDDeckLinkStatusID id, bool fourCC) {
+        int64_t v = 0;
+        if (!statusInt(id, &v)) return @"n/a";
+        return fourCC ? FourCC((uint32_t)v) : [NSString stringWithFormat:@"%lld", (long long)v];
+    }
+    NSString *attributeHex(BMDDeckLinkAttributeID id) {
+        int64_t v = 0;
+        if (!attributeInt(id, &v)) return @"n/a";
+        return [NSString stringWithFormat:@"0x%llX", (unsigned long long)v];
+    }
+    NSString *attributeText(BMDDeckLinkAttributeID id) {
+        int64_t v = 0;
+        if (!attributeInt(id, &v)) return @"n/a";
+        return [NSString stringWithFormat:@"%lld", (long long)v];
+    }
+
+private:
+    IDeckLinkStatus_v15_3_1 *mStatusOld = nullptr;
+    IDeckLinkStatus *mStatus = nullptr;
+    IDeckLinkProfileAttributes_v15_3_1 *mAttrOld = nullptr;
+    IDeckLinkProfileAttributes *mAttr = nullptr;
+};
 
 /// The Nth device the driver lists, or null. The caller releases it.
 static IDeckLink *DeviceAtIndex(NSInteger index) {
@@ -191,7 +254,7 @@ private:
 
     std::mutex _submitLock;       // serialises submitFrame and the playback start
     int64_t _nextFrame;
-    bool _playing;
+    std::atomic<bool> _playing;   // read by other outputs for the side-by-side clock table
     std::atomic<bool> _started;
 
     std::atomic<uint64_t> _scheduled, _completed, _late, _dropped, _flushed;
@@ -208,6 +271,14 @@ private:
     std::atomic<uint64_t> _untracked;     // completions whose frame was not in _inFlight
     std::atomic<int64_t> _startHardwareNs; // hardware clock right after StartScheduledPlayback
     std::atomic<bool> _haveStartClock;
+
+    // Start-up log (printed once per output).
+    NSInteger _deviceIndex;
+    HRESULT _startResult;
+    uint64_t _startFailures;
+    BMDTimeValue _startTimeInFrame, _startTicksPerFrame;
+    HRESULT _startClockResult;
+    NSString *_cardID;            // topological ID: same value = same physical card
 }
 @end
 
@@ -289,6 +360,12 @@ private:
     _startHardwareNs = 0;
     _haveStartClock = false;
 
+    _deviceIndex = index;
+    _startResult = S_OK;
+    _startFailures = 0;
+    _startClockResult = E_FAIL;
+    _cardID = @"n/a";
+
     _deckLink = DeviceAtIndex(index);
     if (!_deckLink) {
         if (error) *error = DLMakeError(1, [NSString stringWithFormat:
@@ -332,7 +409,9 @@ private:
 
 - (BOOL)startOutputAndReturnError:(NSError **)error {
     if (_started) return YES;
-    if (_output->EnableVideoOutput(bmdModeHD1080p5994, bmdVideoOutputFlagDefault) != S_OK) {
+    HRESULT enableResult = _output->EnableVideoOutput(bmdModeHD1080p5994, bmdVideoOutputFlagDefault);
+    [self logOutputEnabled:enableResult];
+    if (enableResult != S_OK) {
         if (error) *error = DLMakeError(10, [NSString stringWithFormat:
             @"EnableVideoOutput failed on %@. Is another application using this connector?", _deviceName]);
         return NO;
@@ -342,27 +421,144 @@ private:
     _nextFrame = 0;
     _playing = false;
     _started = true;
+    [DeckLinkOutputBridge registerStartedOutput:self];
     return YES;
+}
+
+/// One line per output when its video output is enabled: what was asked for, what the driver reports,
+/// which physical card it is on, and the PCIe link as the driver sees it.
+- (void)logOutputEnabled:(HRESULT)enableResult {
+    DeviceQueries q(_deckLink);
+    _cardID = q.attributeHex(BMDDeckLinkTopologicalID);
+    printf("decklink output [index %ld] %s: EnableVideoOutput(%s, flags=default)=0x%08X  status: mode=%s flags=%s  "
+           "pcie: width=%s speed=%s (raw driver values)  card: topologicalID=%s groupID=%s persistentID=%s "
+           "subDevice=%s of %s%s\n",
+           (long)_deviceIndex, _deviceName.UTF8String, FourCC(bmdModeHD1080p5994).UTF8String, (unsigned)enableResult,
+           q.statusText(bmdDeckLinkStatusCurrentVideoOutputMode, true).UTF8String,
+           q.statusText(bmdDeckLinkStatusCurrentVideoOutputFlags, false).UTF8String,
+           q.statusText(bmdDeckLinkStatusPCIExpressLinkWidth, false).UTF8String,
+           q.statusText(bmdDeckLinkStatusPCIExpressLinkSpeed, false).UTF8String,
+           _cardID.UTF8String,
+           q.attributeHex(BMDDeckLinkDeviceGroupID).UTF8String,
+           q.attributeHex(BMDDeckLinkPersistentID).UTF8String,
+           q.attributeText(BMDDeckLinkSubDeviceIndex).UTF8String,
+           q.attributeText(BMDDeckLinkNumberOfSubDevices).UTF8String,
+           q.hasStatus() ? "" : "  (no IDeckLinkStatus interface)");
+}
+
+/// One line per output when its scheduled playback starts. Called without _submitLock held.
+- (void)logPlaybackStarted {
+    DeviceQueries q(_deckLink);
+    NSString *clock = _startClockResult == S_OK
+        ? [NSString stringWithFormat:@"%.9f s (timeInFrame=%.3fms ticksPerFrame=%.3fms)", (double)_startHardwareNs / 1e9,
+           (double)_startTimeInFrame / 1e6, (double)_startTicksPerFrame / 1e6]
+        : [NSString stringWithFormat:@"n/a (0x%08X)", (unsigned)_startClockResult];
+    printf("decklink start  [index %ld] %s: StartScheduledPlayback(0, %lld, 1.0)=0x%08X after %llu failed tries  "
+           "hardwareClock=%s  status: mode=%s pixelFormat=%s (frames: %s)  card=%s\n",
+           (long)_deviceIndex, _deviceName.UTF8String, (long long)_timeScale, (unsigned)_startResult,
+           (unsigned long long)_startFailures, clock.UTF8String,
+           q.statusText(bmdDeckLinkStatusCurrentVideoOutputMode, true).UTF8String,
+           q.statusText(bmdDeckLinkStatusLastVideoOutputPixelFormat, true).UTF8String,
+           FourCC(bmdFormat8BitYUV).UTF8String, _cardID.UTF8String);
+}
+
+// MARK: - Every output's hardware clock side by side
+
+static std::mutex gRegistryLock;
+static NSPointerArray *gRegistry;   // weak: outputs started in this process
+static bool gClockTablePrinted = false;
+
++ (void)registerStartedOutput:(DeckLinkOutputBridge *)output {
+    std::lock_guard<std::mutex> guard(gRegistryLock);
+    if (!gRegistry) gRegistry = [NSPointerArray weakObjectsPointerArray];
+    [gRegistry compact];
+    for (DeckLinkOutputBridge *o in gRegistry) if (o == output) return;
+    [gRegistry addPointer:(__bridge void *)output];
+    gClockTablePrinted = false;
+}
+
+/// Once every started output is playing, read all their hardware clocks back to back and print them
+/// side by side. Outputs that share a clock show the same reading (after removing the time between
+/// reads); independent clocks show unrelated values. Called without any output's _submitLock held.
++ (void)printClockTableIfAllPlaying {
+    NSMutableArray<DeckLinkOutputBridge *> *outputs = [NSMutableArray array];
+    {
+        std::lock_guard<std::mutex> guard(gRegistryLock);
+        if (gClockTablePrinted || !gRegistry) return;
+        for (DeckLinkOutputBridge *o in gRegistry) {
+            if (!o) continue;
+            if (!o->_playing) return;
+            [outputs addObject:o];
+        }
+        if (outputs.count == 0) return;
+        gClockTablePrinted = true;
+    }
+    size_t n = outputs.count;
+    std::vector<BMDTimeValue> hw(n, 0), inFrame(n, 0), perFrame(n, 0);
+    std::vector<HRESULT> hr(n, E_FAIL);
+    std::vector<uint64_t> host(n, 0);
+    for (size_t i = 0; i < n; i++) {
+        DeckLinkOutputBridge *o = outputs[i];
+        host[i] = NowNs();
+        hr[i] = o->_output->GetHardwareReferenceClock(kNanoseconds, &hw[i], &inFrame[i], &perFrame[i]);
+    }
+    printf("decklink clocks (read back to back once every output was playing; \"vs first\" removes the host time between reads):\n");
+    for (size_t i = 0; i < n; i++) {
+        DeckLinkOutputBridge *o = outputs[i];
+        if (hr[i] != S_OK) {
+            printf("  [index %ld] %-24s card=%s  clock n/a (0x%08X)\n", (long)o->_deviceIndex, o->_deviceName.UTF8String,
+                   o->_cardID.UTF8String, (unsigned)hr[i]);
+            continue;
+        }
+        double vsFirst = hr[0] == S_OK
+            ? ((double)(hw[i] - hw[0]) - (double)(host[i] - host[0])) / 1e6 : 0;
+        double startVsFirst = (o->_haveStartClock && outputs[0]->_haveStartClock)
+            ? (double)(o->_startHardwareNs - outputs[0]->_startHardwareNs) / 1e6 : 0;
+        printf("  [index %ld] %-24s card=%s  clock=%.9f s  vs first=%+.3fms  timeInFrame=%.3fms  "
+               "started at clock %.9f s (%+.3fms vs first output's start)\n",
+               (long)o->_deviceIndex, o->_deviceName.UTF8String, o->_cardID.UTF8String, (double)hw[i] / 1e9, vsFirst,
+               (double)inFrame[i] / 1e6, (double)o->_startHardwareNs / 1e9, startVsFirst);
+    }
 }
 
 - (BOOL)submitFrame:(CVPixelBufferRef)pixelBuffer {
     if (!_started) return NO;
-    std::lock_guard<std::mutex> guard(_submitLock);
+    bool justStarted = false;
+    {
+        std::lock_guard<std::mutex> guard(_submitLock);
 
-    PixelBufferFrame *frame = new PixelBufferFrame(pixelBuffer);
-    HRESULT hr = [self scheduleFrame:frame];
-    frame->Release(); // on success the card holds its own reference until the frame completes
-    if (hr != S_OK) return NO;
+        PixelBufferFrame *frame = new PixelBufferFrame(pixelBuffer);
+        HRESULT hr = [self scheduleFrame:frame];
+        frame->Release(); // on success the card holds its own reference until the frame completes
+        if (hr != S_OK) return NO;
 
-    _nextFrame++;
-    _scheduled++;
-    if (!_playing && _nextFrame >= _depth) {
-        if (_output->StartScheduledPlayback(0, _timeScale, 1.0) == S_OK) {
-            _playing = true;
-            [self noteStartClock];
-        }
+        _nextFrame++;
+        _scheduled++;
+        if (!_playing && _nextFrame >= _depth) justStarted = [self startPlaybackLocked];
     }
+    if (justStarted) [self afterPlaybackStarted];
     return YES;
+}
+
+/// StartScheduledPlayback(0, ...) and the clock reading right after it. Called with _submitLock held.
+- (bool)startPlaybackLocked {
+    _startResult = _output->StartScheduledPlayback(0, _timeScale, 1.0);
+    if (_startResult != S_OK) {
+        if (_startFailures++ == 0) {
+            printf("decklink start  [index %ld] %s: StartScheduledPlayback failed (0x%08X); retrying on the next frame\n",
+                   (long)_deviceIndex, _deviceName.UTF8String, (unsigned)_startResult);
+        }
+        return false;
+    }
+    _playing = true;
+    [self noteStartClock];
+    return true;
+}
+
+/// Start-up logging, outside every lock (printing must not hold up another output's submit).
+- (void)afterPlaybackStarted {
+    [self logPlaybackStarted];
+    [DeckLinkOutputBridge printClockTableIfAllPlaying];
 }
 
 /// ScheduleVideoFrame at the next display time, with the driver-call measurements around it.
@@ -392,8 +588,11 @@ private:
 /// completion is this plus the end of its display slot.
 - (void)noteStartClock {
     BMDTimeValue hw = 0, inFrame = 0, perFrame = 0;
-    if (_output->GetHardwareReferenceClock(kNanoseconds, &hw, &inFrame, &perFrame) == S_OK) {
+    _startClockResult = _output->GetHardwareReferenceClock(kNanoseconds, &hw, &inFrame, &perFrame);
+    if (_startClockResult == S_OK) {
         _startHardwareNs = hw;
+        _startTimeInFrame = inFrame;
+        _startTicksPerFrame = perFrame;
         _haveStartClock = true;
     }
 }

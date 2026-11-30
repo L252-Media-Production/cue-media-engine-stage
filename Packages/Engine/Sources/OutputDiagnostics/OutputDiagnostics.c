@@ -3,6 +3,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #define LOAD(p) __atomic_load_n((p), __ATOMIC_RELAXED)
 #define STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
@@ -257,4 +259,94 @@ int dl_slots_find(const DLSlotPool *p, const void *key) {
         if (__atomic_load_n(&p->keys[i], __ATOMIC_ACQUIRE) == key) return i;
     }
     return -1;
+}
+
+// MARK: - Buffer pool
+
+struct DLBufferPool {
+    DLSlotPool *slots;                // key = buffer address (fixed for the pool's life)
+    size_t bufferSize;                // rounded up to whole pages
+    int peakInUse;
+    uint64_t allocations;
+    uint64_t releases;
+    uint64_t failedAllocations;
+    uint64_t badReleases;
+};
+
+DLBufferPool *dl_buffers_create(int count, size_t bufferSize) {
+    if (count < 1 || count > DL_SLOT_POOL_MAX || bufferSize == 0) return NULL;
+    DLBufferPool *p = calloc(1, sizeof(DLBufferPool));
+    if (!p) return NULL;
+    p->slots = dl_slots_create(count);
+    if (!p->slots) { free(p); return NULL; }
+    size_t page = (size_t)getpagesize();
+    p->bufferSize = (bufferSize + page - 1) / page * page;
+    for (int i = 0; i < count; i++) {
+        void *buffer = mmap(NULL, p->bufferSize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (buffer == MAP_FAILED) {
+            dl_buffers_destroy(p);
+            return NULL;
+        }
+        memset(buffer, 0, p->bufferSize); // fault every page in now, not on the first frame
+        dl_slots_set_key(p->slots, i, buffer);
+    }
+    return p;
+}
+
+void dl_buffers_destroy(DLBufferPool *p) {
+    if (!p) return;
+    for (int i = 0; i < dl_slots_capacity(p->slots); i++) {
+        void *buffer = dl_slots_key(p->slots, i);
+        if (buffer) munmap(buffer, p->bufferSize);
+    }
+    dl_slots_destroy(p->slots);
+    free(p);
+}
+
+void *dl_buffers_allocate(DLBufferPool *p, size_t size) {
+    if (!p) return NULL;
+    if (size > p->bufferSize) {
+        ADD(&p->failedAllocations, 1);
+        return NULL;
+    }
+    int index = dl_slots_acquire(p->slots);
+    if (index < 0) {
+        ADD(&p->failedAllocations, 1);
+        return NULL;
+    }
+    ADD(&p->allocations, 1);
+    int inUse = dl_slots_in_use_count(p->slots);
+    int seen = LOAD(&p->peakInUse);
+    while (inUse > seen && !__atomic_compare_exchange_n(&p->peakInUse, &seen, inUse, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return dl_slots_key(p->slots, index);
+}
+
+bool dl_buffers_release(DLBufferPool *p, void *buffer) {
+    if (!p) return false;
+    int index = dl_slots_find(p->slots, buffer);
+    if (index < 0 || !dl_slots_release(p->slots, index)) {
+        ADD(&p->badReleases, 1);
+        return false;
+    }
+    ADD(&p->releases, 1);
+    return true;
+}
+
+bool dl_buffers_owns(const DLBufferPool *p, const void *buffer) {
+    return p && dl_slots_find(p->slots, buffer) >= 0;
+}
+
+DLBufferPoolStats dl_buffers_stats(const DLBufferPool *p) {
+    DLBufferPoolStats s;
+    memset(&s, 0, sizeof(s));
+    if (!p) return s;
+    s.count = dl_slots_capacity(p->slots);
+    s.bufferSize = p->bufferSize;
+    s.inUse = dl_slots_in_use_count(p->slots);
+    s.peakInUse = LOAD(&p->peakInUse);
+    s.allocations = LOAD(&p->allocations);
+    s.releases = LOAD(&p->releases);
+    s.failedAllocations = LOAD(&p->failedAllocations);
+    s.badReleases = LOAD(&p->badReleases);
+    return s;
 }

@@ -202,6 +202,60 @@ private:
     std::atomic<ULONG> mRefCount;
 };
 
+/// `--decklink-frames alloc`: serves the driver's frame buffers from a fixed set of page-aligned buffers
+/// (a DLBufferPool) that are allocated once, before output starts, and never freed while the output
+/// exists. The driver therefore sees the same addresses for every frame of the run.
+///
+/// Thread safety: AllocateBuffer and ReleaseBuffer may be called from any driver thread; the pool is
+/// lock-free. Commit and Decommit only count calls: the memory stays allocated either way (that is the
+/// point of the experiment). The pool is unmapped when the last reference is released.
+class PoolAllocator : public IDeckLinkMemoryAllocator_v14_2_1 {
+public:
+    PoolAllocator(DLBufferPool *pool) : mPool(pool), mRefCount(1) {}
+
+    HRESULT AllocateBuffer(uint32_t bufferSize, void **allocatedBuffer) override {
+        if (!allocatedBuffer) return E_INVALIDARG;
+        uint32_t seen = mLargestRequest.load();
+        while (bufferSize > seen && !mLargestRequest.compare_exchange_weak(seen, bufferSize)) {}
+        *allocatedBuffer = dl_buffers_allocate(mPool, bufferSize);
+        return *allocatedBuffer ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT ReleaseBuffer(void *buffer) override {
+        return dl_buffers_release(mPool, buffer) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT Commit() override { mCommits++; return S_OK; }
+    HRESULT Decommit() override { mDecommits++; return S_OK; }
+
+    HRESULT QueryInterface(REFIID iid, LPVOID *ppv) override {
+        CFUUIDBytes iunknown = CFUUIDGetUUIDBytes(IUnknownUUID);
+        if (SameIID(iid, iunknown) || SameIID(iid, IID_IDeckLinkMemoryAllocator_v14_2_1)) {
+            *ppv = static_cast<IDeckLinkMemoryAllocator_v14_2_1 *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG AddRef() override { return ++mRefCount; }
+    ULONG Release() override {
+        ULONG n = --mRefCount;
+        if (n == 0) delete this;
+        return n;
+    }
+
+    DLBufferPool *pool() const { return mPool; }
+    uint32_t largestRequest() const { return mLargestRequest.load(); }
+    uint64_t commits() const { return mCommits.load(); }
+    uint64_t decommits() const { return mDecommits.load(); }
+
+private:
+    ~PoolAllocator() { dl_buffers_destroy(mPool); }
+    DLBufferPool *mPool;
+    std::atomic<ULONG> mRefCount;
+    std::atomic<uint32_t> mLargestRequest{0};
+    std::atomic<uint64_t> mCommits{0}, mDecommits{0};
+};
+
 @class DeckLinkOutputBridge;
 
 @interface DeckLinkOutputBridge ()
@@ -279,6 +333,15 @@ private:
     BMDTimeValue _startTimeInFrame, _startTicksPerFrame;
     HRESULT _startClockResult;
     NSString *_cardID;            // topological ID: same value = same physical card
+
+    // --decklink-frames create|alloc: a ring of driver-made frames, filled by copying each submit.
+    DLFrameMode _frameMode;
+    long _frameWidth, _frameHeight;
+    std::vector<IDeckLinkMutableVideoFrame_v14_2_1 *> _ringFrames;
+    DLSlotPool *_ring;            // key = ring frame, in use while it is queued on the card
+    PoolAllocator *_allocator;    // alloc mode only
+    DLHistogram *_copyTime;       // CVPixelBuffer -> ring frame copy
+    std::atomic<uint64_t> _ringEmpty;  // submits refused because every ring frame was still queued
 }
 @end
 
@@ -341,10 +404,22 @@ private:
 - (nullable instancetype)initWithDeviceIndex:(NSInteger)index
                                        depth:(NSInteger)depth
                                        error:(NSError **)error {
+    return [self initWithDeviceIndex:index depth:depth frameMode:DLFrameModeWrap error:error];
+}
+
+- (nullable instancetype)initWithDeviceIndex:(NSInteger)index
+                                       depth:(NSInteger)depth
+                                   frameMode:(DLFrameMode)frameMode
+                                       error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
 
     _depth = MAX((NSInteger)2, depth);
+    _frameMode = frameMode;
+    _ring = nullptr;
+    _allocator = nullptr;
+    _copyTime = dl_histogram_create();
+    _ringEmpty = 0;
     _roomSignal = dispatch_semaphore_create(0);
     _started = false;
     _playing = false;
@@ -402,18 +477,30 @@ private:
         return nil;
     }
     mode->GetFrameRate(&_frameDuration, &_timeScale);
+    _frameWidth = mode->GetWidth();
+    _frameHeight = mode->GetHeight();
     mode->Release();
+    if (_frameMode != DLFrameModeWrap && _depth + 2 > DL_SLOT_POOL_MAX) {
+        if (error) *error = DLMakeError(6, [NSString stringWithFormat:
+            @"--decklink-frames create/alloc supports a depth of at most %d.", DL_SLOT_POOL_MAX - 2]);
+        return nil;
+    }
     _frameRate = (double)_timeScale / (double)_frameDuration;
     return self;
 }
 
 - (BOOL)startOutputAndReturnError:(NSError **)error {
     if (_started) return YES;
+    if (_frameMode == DLFrameModeAlloc && ![self installAllocatorAndReturnError:error]) return NO;
     HRESULT enableResult = _output->EnableVideoOutput(bmdModeHD1080p5994, bmdVideoOutputFlagDefault);
     [self logOutputEnabled:enableResult];
     if (enableResult != S_OK) {
         if (error) *error = DLMakeError(10, [NSString stringWithFormat:
             @"EnableVideoOutput failed on %@. Is another application using this connector?", _deviceName]);
+        return NO;
+    }
+    if (_frameMode != DLFrameModeWrap && ![self createRingAndReturnError:error]) {
+        _output->DisableVideoOutput();
         return NO;
     }
     _callback = new OutputCallback(self);
@@ -460,6 +547,128 @@ private:
            q.statusText(bmdDeckLinkStatusCurrentVideoOutputMode, true).UTF8String,
            q.statusText(bmdDeckLinkStatusLastVideoOutputPixelFormat, true).UTF8String,
            FourCC(bmdFormat8BitYUV).UTF8String, _cardID.UTF8String);
+}
+
+// MARK: - --decklink-frames create|alloc
+
+static NSString *FrameModeName(DLFrameMode mode) {
+    switch (mode) {
+        case DLFrameModeWrap: return @"wrap";
+        case DLFrameModeCreate: return @"create";
+        case DLFrameModeAlloc: return @"alloc";
+    }
+    return @"?";
+}
+
+/// alloc mode: hand the driver our never-freed buffers. Must happen before EnableVideoOutput.
+- (BOOL)installAllocatorAndReturnError:(NSError **)error {
+    if (_allocator) return YES;
+    // One buffer per ring frame. The driver may ask for a little more than width x height x 2 (alignment),
+    // so leave 64 KB of headroom; the pool also rounds up to whole pages.
+    size_t frameBytes = (size_t)(_frameWidth * 2) * (size_t)_frameHeight + 65536;
+    DLBufferPool *pool = dl_buffers_create((int)(_depth + 2), frameBytes);
+    if (!pool) {
+        if (error) *error = DLMakeError(11, @"Could not allocate the frame buffer pool for --decklink-frames alloc.");
+        return NO;
+    }
+    _allocator = new PoolAllocator(pool);
+    HRESULT hr = _output->SetVideoOutputFrameMemoryAllocator(_allocator);
+    DLBufferPoolStats st = dl_buffers_stats(pool);
+    printf("decklink frames [index %ld] %s: alloc: SetVideoOutputFrameMemoryAllocator=0x%08X, %d buffers of %zu bytes\n",
+           (long)_deviceIndex, _deviceName.UTF8String, (unsigned)hr, st.count, st.bufferSize);
+    if (hr != S_OK) {
+        if (error) *error = DLMakeError(12, [NSString stringWithFormat:
+            @"SetVideoOutputFrameMemoryAllocator failed on %@ (0x%08X).", _deviceName, (unsigned)hr]);
+        return NO;
+    }
+    return YES;
+}
+
+/// create/alloc: depth + 2 frames from CreateVideoFrame, owned by this output for the whole run.
+- (BOOL)createRingAndReturnError:(NSError **)error {
+    int count = (int)(_depth + 2);
+    _ring = dl_slots_create(count);
+    if (!_ring) {
+        if (error) *error = DLMakeError(13, @"Could not create the frame ring.");
+        return NO;
+    }
+    int32_t rowBytes = (int32_t)(_frameWidth * 2);   // 8-bit 4:2:2: 2 bytes per pixel
+    int fromPool = 0;
+    for (int i = 0; i < count; i++) {
+        IDeckLinkMutableVideoFrame_v14_2_1 *frame = nullptr;
+        HRESULT hr = _output->CreateVideoFrame((int32_t)_frameWidth, (int32_t)_frameHeight, rowBytes,
+                                               bmdFormat8BitYUV, bmdFrameFlagDefault, &frame);
+        if (hr != S_OK || !frame) {
+            if (error) *error = DLMakeError(14, [NSString stringWithFormat:
+                @"CreateVideoFrame %d of %d failed on %@ (0x%08X).", i + 1, count, _deviceName, (unsigned)hr]);
+            [self releaseRing];
+            return NO;
+        }
+        void *bytes = nullptr;
+        if (frame->GetBytes(&bytes) == S_OK && bytes) {
+            memset(bytes, 0, (size_t)frame->GetRowBytes() * (size_t)_frameHeight);
+            if (_allocator && dl_buffers_owns(_allocator->pool(), bytes)) fromPool++;
+        }
+        _ringFrames.push_back(frame);
+        dl_slots_set_key(_ring, i, static_cast<IDeckLinkVideoFrame_v14_2_1 *>(frame));
+    }
+    NSString *where = _allocator
+        ? [NSString stringWithFormat:@"%d of them in our allocator's buffers (largest request %u bytes, commits %llu)",
+           fromPool, _allocator->largestRequest(), (unsigned long long)_allocator->commits()]
+        : @"driver-allocated memory";
+    printf("decklink frames [index %ld] %s: %s: ring of %d frames %ldx%ld rowBytes=%d 2vuy, %s\n",
+           (long)_deviceIndex, _deviceName.UTF8String, FrameModeName(_frameMode).UTF8String, count,
+           _frameWidth, _frameHeight, rowBytes, where.UTF8String);
+    return YES;
+}
+
+/// Drop our references to the ring frames. The slot pool itself stays until dealloc, so a completion
+/// callback still in flight during stop only compares pointers against it.
+- (void)releaseRing {
+    for (auto *frame : _ringFrames) frame->Release();
+    _ringFrames.clear();
+}
+
+/// create/alloc submit: copy the packed 2vuy bytes into a free ring frame and schedule it.
+/// Called with _submitLock held. Returns the ScheduleVideoFrame result, or E_FAIL with no free frame.
+- (HRESULT)scheduleCopyOf:(CVPixelBufferRef)pixelBuffer {
+    int slot = dl_slots_acquire(_ring);
+    if (slot < 0) {
+        _ringEmpty++;
+        return E_FAIL;
+    }
+    IDeckLinkMutableVideoFrame_v14_2_1 *frame = _ringFrames[(size_t)slot];
+
+    uint64_t t0 = NowNs();
+    void *dst = nullptr;
+    bool copied = false;
+    if (frame->GetBytes(&dst) == S_OK && dst &&
+        CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        const uint8_t *src = (const uint8_t *)CVPixelBufferGetBaseAddress(pixelBuffer);
+        size_t srcRowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer);
+        size_t dstRowBytes = (size_t)frame->GetRowBytes();
+        // The compositor's buffer is BGRA at half the width, so each row holds width x 2 bytes of 2vuy.
+        size_t rowLength = MIN((size_t)CVPixelBufferGetWidth(pixelBuffer) * 4, dstRowBytes);
+        size_t rows = MIN((size_t)CVPixelBufferGetHeight(pixelBuffer), (size_t)_frameHeight);
+        if (src) {
+            if (srcRowBytes == dstRowBytes) {
+                memcpy(dst, src, dstRowBytes * rows);
+            } else {
+                for (size_t y = 0; y < rows; y++) memcpy((uint8_t *)dst + y * dstRowBytes, src + y * srcRowBytes, rowLength);
+            }
+            copied = true;
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    }
+    dl_histogram_record_ns(_copyTime, NowNs() - t0);
+    if (!copied) {
+        dl_slots_release(_ring, slot);
+        return E_FAIL;
+    }
+
+    HRESULT hr = [self scheduleFrame:frame];
+    if (hr != S_OK) dl_slots_release(_ring, slot);
+    return hr;
 }
 
 // MARK: - Every output's hardware clock side by side
@@ -527,9 +736,14 @@ static bool gClockTablePrinted = false;
     {
         std::lock_guard<std::mutex> guard(_submitLock);
 
-        PixelBufferFrame *frame = new PixelBufferFrame(pixelBuffer);
-        HRESULT hr = [self scheduleFrame:frame];
-        frame->Release(); // on success the card holds its own reference until the frame completes
+        HRESULT hr;
+        if (_frameMode == DLFrameModeWrap) {
+            PixelBufferFrame *frame = new PixelBufferFrame(pixelBuffer);
+            hr = [self scheduleFrame:frame];
+            frame->Release(); // on success the card holds its own reference until the frame completes
+        } else {
+            hr = [self scheduleCopyOf:pixelBuffer];
+        }
         if (hr != S_OK) return NO;
 
         _nextFrame++;
@@ -638,6 +852,10 @@ static bool gClockTablePrinted = false;
     } else {
         _untracked++;
     }
+    if (_ring) {
+        int ringSlot = dl_slots_find_in_use(_ring, frame);
+        if (ringSlot >= 0) dl_slots_release(_ring, ringSlot);   // free for the next submit
+    }
     switch (result) {
         case bmdOutputFrameCompleted: _completed++; break;
         case bmdOutputFrameDisplayedLate: _late++; break;
@@ -661,6 +879,7 @@ static bool gClockTablePrinted = false;
         _callback->Release();
         _callback = nullptr;
     }
+    [self releaseRing];   // the driver drops its own references when it flushes; the allocator outlives this
     dispatch_semaphore_signal(_roomSignal); // wake anyone waiting for room
 }
 
@@ -689,6 +908,8 @@ static bool gClockTablePrinted = false;
     dl_histogram_reset(_waitTime);
     dl_stat_reset(_bufferedAtSubmit);
     dl_stat_reset(_lateness);
+    dl_histogram_reset(_copyTime);
+    _ringEmpty = 0;
     _untracked = 0;
 }
 
@@ -715,6 +936,16 @@ static bool gClockTablePrinted = false;
     } else {
         [line appendString:@" lateness n/a"];
     }
+    if (_frameMode != DLFrameModeWrap) {
+        DLHistogramSummary copy = dl_histogram_summary(_copyTime, 0.99);
+        [line appendFormat:@" copy mean=%.3fms p99=%.3fms max=%.3fms ringEmpty=%llu", copy.meanMs, copy.percentileMs,
+         copy.maxMs, (unsigned long long)_ringEmpty.load()];
+    }
+    if (_allocator) {
+        DLBufferPoolStats st = dl_buffers_stats(_allocator->pool());
+        [line appendFormat:@" pool inUse=%d/%d failed=%llu", st.inUse, st.count, (unsigned long long)st.failedAllocations];
+    }
+    [line appendFormat:@" frames=%@", FrameModeName(_frameMode)];
     uint64_t untracked = _untracked;
     if (untracked > 0) [line appendFormat:@" untracked=%llu", (unsigned long long)untracked];
     return line;
@@ -729,6 +960,10 @@ static bool gClockTablePrinted = false;
     dl_stat_destroy(_bufferedAtSubmit);
     dl_stat_destroy(_lateness);
     dl_slots_destroy(_inFlight);
+    dl_histogram_destroy(_copyTime);
+    [self releaseRing];
+    dl_slots_destroy(_ring);
+    if (_allocator) _allocator->Release();   // after the output: the driver may still return buffers until then
 }
 
 @end
@@ -743,6 +978,13 @@ static bool gClockTablePrinted = false;
 
 - (nullable instancetype)initWithDeviceIndex:(NSInteger)index
                                        depth:(NSInteger)depth
+                                       error:(NSError **)error {
+    return [self initWithDeviceIndex:index depth:depth frameMode:DLFrameModeWrap error:error];
+}
+
+- (nullable instancetype)initWithDeviceIndex:(NSInteger)index
+                                       depth:(NSInteger)depth
+                                   frameMode:(DLFrameMode)frameMode
                                        error:(NSError **)error {
     if (error) *error = DLMakeError(100, @"Built without the DeckLink SDK. See docs/sdk-setup.md.");
     return nil;

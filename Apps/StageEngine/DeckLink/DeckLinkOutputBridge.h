@@ -40,6 +40,20 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint32_t minBuffered;
 @end
 
+/// How frames reach the card (`--decklink-frames`). An experiment for the four-outputs-per-card limit;
+/// queue depth, pacing and counters are the same in every mode.
+typedef NS_ENUM(NSInteger, DLFrameMode) {
+    /// Today's behaviour: every submit wraps the compositor's CVPixelBuffer in a new frame object that
+    /// points at its memory (no copy). The driver sees a different buffer each frame.
+    DLFrameModeWrap = 0,
+    /// The output pre-creates a ring of depth + 2 frames with IDeckLinkOutput::CreateVideoFrame (memory
+    /// the driver allocates itself), and each submit copies the YUV bytes into a free ring frame.
+    DLFrameModeCreate = 1,
+    /// As `create`, but the ring's memory comes from our IDeckLinkMemoryAllocator: depth + 2 page-aligned
+    /// buffers allocated once and never freed, so the driver sees the same addresses for the whole run.
+    DLFrameModeAlloc = 2,
+};
+
 /// Scheduled 1080p59.94 video output on one DeckLink connector.
 ///
 /// Frames are scheduled ahead of time on the card's own clock. `depth` frames are queued before
@@ -52,6 +66,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithDeviceIndex:(NSInteger)index
                                        depth:(NSInteger)depth
                                        error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithDeviceIndex:(NSInteger)index
+                                       depth:(NSInteger)depth
+                                   frameMode:(DLFrameMode)frameMode
+                                       error:(NSError * _Nullable * _Nullable)error;
+
+@property (nonatomic, readonly) DLFrameMode frameMode;
 
 @property (nonatomic, readonly) double frameRate;
 @property (nonatomic, copy, readonly) NSString *deviceName;

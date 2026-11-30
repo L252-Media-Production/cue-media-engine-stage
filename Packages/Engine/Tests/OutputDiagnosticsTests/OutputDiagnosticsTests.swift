@@ -230,3 +230,95 @@ final class SlotPoolTests: XCTestCase {
         XCTAssertFalse(doubleIssue)
     }
 }
+
+/// `--decklink-frames alloc`: the bridge's IDeckLinkMemoryAllocator is a thin COM shell over DLBufferPool.
+/// These tests drive the pool the way the driver drives the allocator.
+final class BufferPoolTests: XCTestCase {
+    let frameBytes = 1920 * 2 * 1080   // 1080p 8-bit 4:2:2
+
+    func testBuffersArePageAlignedAndRoundedUp() {
+        let pool = dl_buffers_create(4, frameBytes)!
+        defer { dl_buffers_destroy(pool) }
+        let page = Int(getpagesize())
+        let stats = dl_buffers_stats(pool)
+        XCTAssertEqual(stats.count, 4)
+        XCTAssertGreaterThanOrEqual(stats.bufferSize, frameBytes)
+        XCTAssertEqual(Int(stats.bufferSize) % page, 0)
+        var seen = Set<Int>()
+        for _ in 0..<4 {
+            let buffer = dl_buffers_allocate(pool, frameBytes)!
+            XCTAssertEqual(Int(bitPattern: buffer) % page, 0)
+            seen.insert(Int(bitPattern: buffer))
+            // Writable over the whole requested size.
+            buffer.storeBytes(of: 0xAB, toByteOffset: frameBytes - 1, as: UInt8.self)
+        }
+        XCTAssertEqual(seen.count, 4)
+    }
+
+    func testFakeDriverSeesTheSameAddressesForever() {
+        // A fake driver: creates depth+2 frames (one AllocateBuffer each), destroys them on stop
+        // (ReleaseBuffer), and does it again on the next start. The addresses never change.
+        let depth = 6
+        let pool = dl_buffers_create(Int32(depth + 2), frameBytes)!
+        defer { dl_buffers_destroy(pool) }
+        var first = Set<Int>()
+        for _ in 0..<(depth + 2) { first.insert(Int(bitPattern: dl_buffers_allocate(pool, frameBytes)!)) }
+        for address in first { XCTAssertTrue(dl_buffers_release(pool, UnsafeMutableRawPointer(bitPattern: address)!)) }
+        var second = Set<Int>()
+        for _ in 0..<(depth + 2) { second.insert(Int(bitPattern: dl_buffers_allocate(pool, frameBytes)!)) }
+        XCTAssertEqual(first, second)
+        let stats = dl_buffers_stats(pool)
+        XCTAssertEqual(stats.allocations, UInt64(2 * (depth + 2)))
+        XCTAssertEqual(stats.releases, UInt64(depth + 2))
+        XCTAssertEqual(stats.inUse, Int32(depth + 2))
+        XCTAssertEqual(stats.peakInUse, Int32(depth + 2))
+        XCTAssertEqual(stats.failedAllocations, 0)
+    }
+
+    func testRefusesOversizeAndExhaustion() {
+        let pool = dl_buffers_create(2, frameBytes)!
+        defer { dl_buffers_destroy(pool) }
+        let size = Int(dl_buffers_stats(pool).bufferSize)
+        XCTAssertNil(dl_buffers_allocate(pool, size + 1))
+        XCTAssertNotNil(dl_buffers_allocate(pool, size))
+        XCTAssertNotNil(dl_buffers_allocate(pool, 16))
+        XCTAssertNil(dl_buffers_allocate(pool, 16))
+        XCTAssertEqual(dl_buffers_stats(pool).failedAllocations, 2)
+    }
+
+    func testBadReleasesAreCountedNotFatal() {
+        let pool = dl_buffers_create(2, 4096)!
+        defer { dl_buffers_destroy(pool) }
+        let buffer = dl_buffers_allocate(pool, 4096)!
+        XCTAssertTrue(dl_buffers_owns(pool, buffer))
+        XCTAssertTrue(dl_buffers_release(pool, buffer))
+        XCTAssertFalse(dl_buffers_release(pool, buffer))                       // twice
+        var local = 0
+        XCTAssertFalse(withUnsafeMutablePointer(to: &local) { dl_buffers_release(pool, $0) }) // not ours
+        XCTAssertFalse(dl_buffers_owns(pool, UnsafeRawPointer(bitPattern: 0x10)!))
+        XCTAssertEqual(dl_buffers_stats(pool).badReleases, 2)
+    }
+
+    func testRejectsBadSizes() {
+        XCTAssertNil(dl_buffers_create(0, 4096))
+        XCTAssertNil(dl_buffers_create(65, 4096))
+        XCTAssertNil(dl_buffers_create(2, 0))
+    }
+
+    func testConcurrentAllocateRelease() {
+        let pool = dl_buffers_create(8, 4096)!
+        defer { dl_buffers_destroy(pool) }
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in
+            for _ in 0..<5_000 {
+                if let buffer = dl_buffers_allocate(pool, 4096) {
+                    XCTAssertTrue(dl_buffers_release(pool, buffer))
+                }
+            }
+        }
+        let stats = dl_buffers_stats(pool)
+        XCTAssertEqual(stats.inUse, 0)
+        XCTAssertEqual(stats.badReleases, 0)
+        XCTAssertEqual(stats.allocations, stats.releases)
+        XCTAssertLessThanOrEqual(stats.peakInUse, 8)
+    }
+}

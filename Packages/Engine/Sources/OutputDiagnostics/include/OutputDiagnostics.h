@@ -4,6 +4,8 @@
 // - DLHistogram: fixed-bucket timing histogram (mean, percentile, max) with no allocation per sample.
 // - DLStat: running count / mean / min / max of signed values (queue levels, lateness).
 // - DLSlotPool: up to 64 slots handed out and returned from different threads (frame rings, in-flight tables).
+// - DLBufferPool: fixed set of page-aligned buffers that are allocated once and never freed while the
+//   pool lives (backs the custom IDeckLinkMemoryAllocator).
 //
 // All objects are created once at setup time. Recording, acquiring and releasing never allocate and
 // never take a lock (relaxed atomics), so they are safe on the render thread and in driver callbacks.
@@ -91,6 +93,35 @@ int64_t dl_slots_value(const DLSlotPool *p, int index);
 int dl_slots_find_in_use(const DLSlotPool *p, const void *key);
 /// Index of any slot (in use or not) whose key is `key`, or -1.
 int dl_slots_find(const DLSlotPool *p, const void *key);
+
+// MARK: - Buffer pool
+
+typedef struct DLBufferPool DLBufferPool;
+
+typedef struct {
+    int count;
+    size_t bufferSize;
+    int inUse;
+    int peakInUse;
+    uint64_t allocations;
+    uint64_t releases;
+    /// Requests refused: larger than bufferSize, or every buffer in use.
+    uint64_t failedAllocations;
+    /// Releases of a pointer the pool does not own or that was not in use.
+    uint64_t badReleases;
+} DLBufferPoolStats;
+
+/// `count` buffers (1...64) of at least `bufferSize` bytes, each page-aligned and touched once so the
+/// pages are resident. NULL on failure.
+DLBufferPool *dl_buffers_create(int count, size_t bufferSize);
+/// Unmaps every buffer. Only call when nothing can still use them.
+void dl_buffers_destroy(DLBufferPool *p);
+/// A free buffer of at least `size` bytes, or NULL (counted in failedAllocations).
+void *dl_buffers_allocate(DLBufferPool *p, size_t size);
+/// false (counted in badReleases) if the pool does not own `buffer` or it was not in use.
+bool dl_buffers_release(DLBufferPool *p, void *buffer);
+bool dl_buffers_owns(const DLBufferPool *p, const void *buffer);
+DLBufferPoolStats dl_buffers_stats(const DLBufferPool *p);
 
 #ifdef __cplusplus
 }

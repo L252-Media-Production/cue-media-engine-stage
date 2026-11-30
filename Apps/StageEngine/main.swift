@@ -40,6 +40,14 @@ import Metal
 //     --decklink-start independent|together each output starts playback on its own once its queue is full
 //                                           (default), or all are pre-rolled and started back to back
 //
+//   Bare output test (no compositor, video or render loop; NOT engine numbers):
+//     --bare-outputs INDEX[,INDEX..]  [--bare-format 2vuy|v210] [--bare-rate 5994|2997|30]
+//                    [--bare-drive callbacks|leader] [--depth N (default 6)] [--seconds S] [--warmup W] [--report-every R]
+//     Each output plays 24 pre-made CreateVideoFrame frames (a stepping bar). callbacks: every output schedules
+//     from its own completion callback (SDK sample pattern). leader: one thread paced by the first output feeds
+//     all of them (the engine's shape). Ends with "bare: PASS" or "bare: FAIL"; prints "SKIP: ..." if the
+//     card does not support the mode/format.
+//
 // In Xcode, set arguments under Product > Scheme > Edit Scheme > Run > Arguments.
 
 // Xcode's console is a pipe, so stdout would otherwise be block-buffered and show nothing until exit.
@@ -107,6 +115,36 @@ func frameModeName(_ mode: DLFrameMode) -> String {
     case .alloc: return "alloc"
     @unknown default: return "?"
     }
+}
+
+if arguments.contains("--bare-outputs") {
+    guard let indexText = value(after: "--bare-outputs") else {
+        print("--bare-outputs needs device numbers, for example 4,5,6,7 (see --list-decklink)")
+        exit(1)
+    }
+    let indexes = indexText.split(separator: ",").compactMap { Int($0) }
+    guard !indexes.isEmpty, indexes.count == indexText.split(separator: ",").count, Set(indexes).count == indexes.count else {
+        print("--bare-outputs needs distinct device numbers, for example 4,5,6,7 (see --list-decklink)")
+        exit(1)
+    }
+    func choice(_ flag: String, _ allowed: [String], _ fallback: String) -> String {
+        guard arguments.contains(flag) else { return fallback }
+        guard let v = value(after: flag), allowed.contains(v) else {
+            print("\(flag) needs one of: \(allowed.joined(separator: ", "))")
+            exit(1)
+        }
+        return v
+    }
+    let options = BareOutputOptions()
+    options.indexes = indexes.map { NSNumber(value: $0) }
+    options.format = choice("--bare-format", ["2vuy", "v210"], "2vuy")
+    options.rate = choice("--bare-rate", ["5994", "2997", "30"], "5994")
+    options.leaderDrive = choice("--bare-drive", ["callbacks", "leader"], "callbacks") == "leader"
+    options.depth = value(after: "--depth").flatMap(Int.init) ?? 6
+    options.seconds = seconds
+    options.warmup = warmup
+    options.reportEvery = reportEvery
+    exit(BareOutputTest.run(with: options))
 }
 
 if arguments.contains("--list-decklink") {

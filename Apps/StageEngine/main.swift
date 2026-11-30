@@ -37,6 +37,8 @@ import Metal
 //     --decklink-frames wrap|create|alloc   how frames reach the card: wrap the compositor's buffer (default),
 //                                           copy into frames from CreateVideoFrame, or the same with our own
 //                                           never-freed IDeckLinkMemoryAllocator buffers
+//     --decklink-start independent|together each output starts playback on its own once its queue is full
+//                                           (default), or all are pre-rolled and started back to back
 //
 // In Xcode, set arguments under Product > Scheme > Edit Scheme > Run > Arguments.
 
@@ -82,6 +84,18 @@ func decklinkFrameMode() -> DLFrameMode {
 func rejectDeckLinkFlagsWithFakes() {
     for flag in ["--decklink-frames", "--decklink-start"] where arguments.contains(flag) {
         print("\(flag) applies to --decklink outputs only, not --fake-outputs.")
+        exit(1)
+    }
+}
+
+/// `--decklink-start independent|together` (default independent): a shared start group, or nil.
+func decklinkStartGroup() -> DLStartGroup? {
+    guard arguments.contains("--decklink-start") else { return nil }
+    switch value(after: "--decklink-start") {
+    case "independent": return nil
+    case "together": return DLStartGroup()
+    default:
+        print("--decklink-start needs independent or together")
         exit(1)
     }
 }
@@ -216,9 +230,11 @@ if let canvasText = value(after: "--canvas") {
             for index in indexes { sinks.append(FakePacedOutputSink(index: index + 1, depth: depth)) }
         } else {
             let frameMode = decklinkFrameMode()
-            print("decklink experiment: frames=\(frameModeName(frameMode))")
+            let startGroup = decklinkStartGroup()
+            print("decklink experiment: frames=\(frameModeName(frameMode)) start=\(startGroup == nil ? "independent" : "together")")
             for index in indexes {
-                sinks.append(try DeckLinkOutputSink(deviceIndex: index, depth: depth, frameMode: frameMode))
+                sinks.append(try DeckLinkOutputSink(deviceIndex: index, depth: depth, frameMode: frameMode,
+                                                    startGroup: startGroup))
             }
         }
 
@@ -308,9 +324,11 @@ if hasInput {
             }
             let depth = value(after: "--depth").flatMap(Int.init) ?? 4
             let frameMode = decklinkFrameMode()
-            print("decklink experiment: frames=\(frameModeName(frameMode))")
+            let startGroup = decklinkStartGroup()
+            print("decklink experiment: frames=\(frameModeName(frameMode)) start=\(startGroup == nil ? "independent" : "together")")
             for index in indexes {
-                hardware.append(try DeckLinkOutputSink(deviceIndex: index, depth: depth, frameMode: frameMode))
+                hardware.append(try DeckLinkOutputSink(deviceIndex: index, depth: depth, frameMode: frameMode,
+                                                       startGroup: startGroup))
             }
         }
         if let ndiName = value(after: "--ndi-send") {

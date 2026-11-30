@@ -54,6 +54,16 @@ typedef NS_ENUM(NSInteger, DLFrameMode) {
     DLFrameModeAlloc = 2,
 };
 
+@class DeckLinkOutputBridge;
+
+/// `--decklink-start together`: the outputs in a group do not start playback on their own when their
+/// queue reaches `depth`. Each one reports ready instead; when the last one is ready, that thread calls
+/// StartScheduledPlayback(0, ...) on every output back to back (each in its own device's clock) and
+/// logs the clock reading taken right after each start. If some output is still not ready 2 s after
+/// the first one was, the ready ones are started anyway (logged) so the run cannot hang.
+@interface DLStartGroup : NSObject
+@end
+
 /// Scheduled 1080p59.94 video output on one DeckLink connector.
 ///
 /// Frames are scheduled ahead of time on the card's own clock. `depth` frames are queued before
@@ -73,6 +83,9 @@ typedef NS_ENUM(NSInteger, DLFrameMode) {
                                        error:(NSError * _Nullable * _Nullable)error;
 
 @property (nonatomic, readonly) DLFrameMode frameMode;
+
+/// Join a start group (`--decklink-start together`). Call before `startOutputAndReturnError:`.
+- (void)joinStartGroup:(DLStartGroup *)group;
 
 @property (nonatomic, readonly) double frameRate;
 @property (nonatomic, copy, readonly) NSString *deviceName;

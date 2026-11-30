@@ -18,8 +18,11 @@ final class DeckLinkOutputSink: PacedOutputSink {
     ///   - deviceIndex: position in the driver's device list (see `--list-decklink`).
     ///   - depth: frames queued on the card before playback starts and kept ahead of it.
     ///   - frameMode: how frames reach the card (`--decklink-frames`, see `DLFrameMode`); `.wrap` is the default.
-    init(deviceIndex: Int, depth: Int, frameMode: DLFrameMode = .wrap) throws {
+    ///   - startGroup: `--decklink-start together` (all outputs in the group start back to back); nil starts
+    ///     this output on its own once its queue is full, as before.
+    init(deviceIndex: Int, depth: Int, frameMode: DLFrameMode = .wrap, startGroup: DLStartGroup? = nil) throws {
         bridge = try DeckLinkOutputBridge(deviceIndex: deviceIndex, depth: depth, frameMode: frameMode)
+        if let startGroup { bridge.join(startGroup) }
         targetDepth = depth
         name = "\(bridge.deviceName) (index \(deviceIndex), depth \(depth))"
         frameRate = bridge.frameRate

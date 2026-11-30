@@ -209,7 +209,7 @@ private:
 /// Thread safety: AllocateBuffer and ReleaseBuffer may be called from any driver thread; the pool is
 /// lock-free. Commit and Decommit only count calls: the memory stays allocated either way (that is the
 /// point of the experiment). The pool is unmapped when the last reference is released.
-class PoolAllocator : public IDeckLinkMemoryAllocator_v14_2_1 {
+class PoolAllocator final : public IDeckLinkMemoryAllocator_v14_2_1 {
 public:
     PoolAllocator(DLBufferPool *pool) : mPool(pool), mRefCount(1) {}
 
@@ -260,6 +260,96 @@ private:
 
 @interface DeckLinkOutputBridge ()
 - (void)frameCompleted:(IDeckLinkVideoFrame_v14_2_1 *)frame result:(BMDOutputFrameCompletionResult)result;
+- (bool)startPlaybackForGroupWithHostTime:(uint64_t *)hostNs;
+- (void)afterPlaybackStarted;
+- (NSString *)startSummary;
+@end
+
+// MARK: - --decklink-start together
+
+@interface DLStartGroup () {
+    std::mutex _lock;
+    NSPointerArray *_members;     // weak, in join order
+    NSHashTable *_ready;          // weak
+    bool _started;
+    uint64_t _firstReadyNs;
+}
+- (void)addMember:(DeckLinkOutputBridge *)member;
+- (bool)hasStarted;
+- (void)memberReady:(DeckLinkOutputBridge *)member;
+- (void)startIfStuck;
+@end
+
+@implementation DLStartGroup
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _members = [NSPointerArray weakObjectsPointerArray];
+        _ready = [NSHashTable weakObjectsHashTable];
+        _started = false;
+        _firstReadyNs = 0;
+    }
+    return self;
+}
+
+- (void)addMember:(DeckLinkOutputBridge *)member {
+    std::lock_guard<std::mutex> guard(_lock);
+    [_members addPointer:(__bridge void *)member];
+}
+
+- (bool)hasStarted {
+    std::lock_guard<std::mutex> guard(_lock);
+    return _started;
+}
+
+/// Called (outside the member's submit lock) every time a pre-rolled member gets another frame.
+- (void)memberReady:(DeckLinkOutputBridge *)member {
+    NSArray<DeckLinkOutputBridge *> *toStart = nil;
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        if (_started) return;
+        if (_ready.count == 0) _firstReadyNs = NowNs();
+        [_ready addObject:member];
+        NSMutableArray<DeckLinkOutputBridge *> *all = [NSMutableArray array];
+        for (DeckLinkOutputBridge *m in _members) if (m) [all addObject:m];
+        for (DeckLinkOutputBridge *m in all) if (![_ready containsObject:m]) return;
+        _started = true;
+        toStart = all;
+    }
+    [self startAll:toStart reason:@"every output pre-rolled"];
+}
+
+/// Safety net, called from waitForRoom while a member waits: start whoever is ready after 2 s.
+- (void)startIfStuck {
+    NSMutableArray<DeckLinkOutputBridge *> *toStart = [NSMutableArray array];
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        if (_started || _ready.count == 0 || NowNs() - _firstReadyNs < 2000000000ULL) return;
+        _started = true;
+        for (DeckLinkOutputBridge *m in _members) if (m && [_ready containsObject:m]) [toStart addObject:m];
+    }
+    [self startAll:toStart reason:@"TIMEOUT: not every output pre-rolled within 2 s; starting the ready ones, the rest start on their own"];
+}
+
+/// The tight loop: StartScheduledPlayback on every output back to back, on this thread, then the logs.
+- (void)startAll:(NSArray<DeckLinkOutputBridge *> *)members reason:(NSString *)reason {
+    size_t n = members.count;
+    std::vector<uint64_t> host(n, 0);
+    std::vector<bool> ok(n, false);
+    uint64_t t0 = NowNs();
+    for (size_t i = 0; i < n; i++) ok[i] = [members[i] startPlaybackForGroupWithHostTime:&host[i]];
+    uint64_t t1 = NowNs();
+    printf("decklink start together: %zu outputs (%s), StartScheduledPlayback back to back on one thread in %.3f ms\n",
+           n, reason.UTF8String, (double)(t1 - t0) / 1e6);
+    for (size_t i = 0; i < n; i++) {
+        DeckLinkOutputBridge *m = members[i];
+        printf("  #%zu %s  start call at %+.3fms  %s\n", i + 1, [m startSummary].UTF8String,
+               (double)(host[i] - t0) / 1e6, ok[i] ? "playing" : "NOT playing (retries on its next frame)");
+    }
+    for (size_t i = 0; i < n; i++) if (ok[i]) [members[i] afterPlaybackStarted];
+}
+
 @end
 
 /// Receives frame-completion events from the card.
@@ -342,6 +432,8 @@ private:
     PoolAllocator *_allocator;    // alloc mode only
     DLHistogram *_copyTime;       // CVPixelBuffer -> ring frame copy
     std::atomic<uint64_t> _ringEmpty;  // submits refused because every ring frame was still queued
+
+    DLStartGroup *_startGroup;    // --decklink-start together; nil = start on our own (default)
 }
 @end
 
@@ -733,6 +825,7 @@ static bool gClockTablePrinted = false;
 - (BOOL)submitFrame:(CVPixelBufferRef)pixelBuffer {
     if (!_started) return NO;
     bool justStarted = false;
+    bool wantsGroupStart = false;
     {
         std::lock_guard<std::mutex> guard(_submitLock);
 
@@ -748,10 +841,39 @@ static bool gClockTablePrinted = false;
 
         _nextFrame++;
         _scheduled++;
-        if (!_playing && _nextFrame >= _depth) justStarted = [self startPlaybackLocked];
+        if (!_playing && _nextFrame >= _depth) {
+            if (_startGroup && ![_startGroup hasStarted]) {
+                wantsGroupStart = true;   // pre-rolled: wait for the others instead of starting now
+            } else {
+                justStarted = [self startPlaybackLocked];
+            }
+        }
     }
     if (justStarted) [self afterPlaybackStarted];
+    if (wantsGroupStart) [_startGroup memberReady:self];
     return YES;
+}
+
+- (void)joinStartGroup:(DLStartGroup *)group {
+    _startGroup = group;
+    [group addMember:self];
+}
+
+/// The group's start of this output. Takes _submitLock, so it must be called without it held.
+- (bool)startPlaybackForGroupWithHostTime:(uint64_t *)hostNs {
+    std::lock_guard<std::mutex> guard(_submitLock);
+    *hostNs = NowNs();
+    if (_playing) return true;
+    return [self startPlaybackLocked];
+}
+
+- (NSString *)startSummary {
+    NSString *clock = _startClockResult == S_OK
+        ? [NSString stringWithFormat:@"clock=%.9f s timeInFrame=%.3fms", (double)_startHardwareNs / 1e9,
+           (double)_startTimeInFrame / 1e6]
+        : [NSString stringWithFormat:@"clock n/a (0x%08X)", (unsigned)_startClockResult];
+    return [NSString stringWithFormat:@"[index %ld] %@ card=%@ queued=%lld StartScheduledPlayback=0x%08X %@",
+            (long)_deviceIndex, _deviceName, _cardID, (long long)_nextFrame, (unsigned)_startResult, clock];
 }
 
 /// StartScheduledPlayback(0, ...) and the clock reading right after it. Called with _submitLock held.
@@ -822,6 +944,7 @@ static bool gClockTablePrinted = false;
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)milliseconds * NSEC_PER_MSEC);
     for (;;) {
         if (!_started) return NO;
+        if (_startGroup && !_playing) [_startGroup startIfStuck];
         uint32_t buffered = 0;
         if (_output->GetBufferedVideoFrameCount(&buffered) == S_OK) {
             uint32_t seen = _minBuffered.load();
@@ -970,6 +1093,9 @@ static bool gClockTablePrinted = false;
 
 #else // SDK headers not present: stub that explains what is missing
 
+@implementation DLStartGroup
+@end
+
 @implementation DeckLinkOutputBridge
 
 + (NSArray<DLDeviceInfo *> *)listDevices {
@@ -997,6 +1123,7 @@ static bool gClockTablePrinted = false;
 - (DLOutputCounters *)counters { return [[DLOutputCounters alloc] init]; }
 - (void)resetStatistics {}
 - (NSString *)driverSummary { return @"driver: n/a (built without the DeckLink SDK)"; }
+- (void)joinStartGroup:(DLStartGroup *)group {}
 
 @end
 

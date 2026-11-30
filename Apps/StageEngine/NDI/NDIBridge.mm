@@ -391,12 +391,16 @@ static const NDIlib_v6 *LoadNDI(NSString **failure) {
 
 - (void)captureLoop {
     pthread_setname_np("stage.ndi.receive");
+    // A std::thread has no autorelease pool of its own: drain one per received frame so Objective-C
+    // objects made while storing a frame do not pile up for the life of the receiver.
     while (_running) {
-        NDIlib_video_frame_v2_t video;
-        NDIlib_frame_type_e type = gNDI->recv_capture_v2(_receiver, &video, nullptr, nullptr, 100);
-        if (type != NDIlib_frame_type_video) continue;
-        [self storeFrame:video];
-        gNDI->recv_free_video_v2(_receiver, &video);
+        @autoreleasepool {
+            NDIlib_video_frame_v2_t video;
+            NDIlib_frame_type_e type = gNDI->recv_capture_v2(_receiver, &video, nullptr, nullptr, 100);
+            if (type != NDIlib_frame_type_video) continue;
+            [self storeFrame:video];
+            gNDI->recv_free_video_v2(_receiver, &video);
+        }
     }
 }
 

@@ -98,23 +98,48 @@ public final class VideoLoopSource: @unchecked Sendable {
         return queued.count
     }
 
+    /// Runs on its own raw `Thread`, which only drains its autorelease pool when the thread exits, so
+    /// every pass through the file and every decoded sample gets its own pool.
     private func decodeLoop() {
         var loopIndex = 0.0
         while !isStopping {
-            guard let reader = try? AVAssetReader(asset: asset) else { return }
-            let settings: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-            ]
-            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
-            output.alwaysCopiesSampleData = false
-            guard reader.canAdd(output) else { return }
-            reader.add(output)
-            guard reader.startReading() else { return }
+            let ok = autoreleasepool { decodePass(loopIndex: loopIndex) }
+            guard ok else { return }
+            loopIndex += 1
+        }
+    }
 
-            while !isStopping, let sample = output.copyNextSampleBuffer() {
-                guard let image = CMSampleBufferGetImageBuffer(sample) else { continue }
-                let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+    private enum DecodeStep {
+        case endOfFile
+        case noImage
+        case frame(CVPixelBuffer, pts: Double)
+    }
+
+    /// One pass through the file. Returns false when the reader cannot be set up (decoding then stops).
+    private func decodePass(loopIndex: Double) -> Bool {
+        guard let reader = try? AVAssetReader(asset: asset) else { return false }
+        let settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+
+        decoding: while !isStopping {
+            let step: DecodeStep = autoreleasepool {
+                guard let sample = output.copyNextSampleBuffer() else { return .endOfFile }
+                guard let image = CMSampleBufferGetImageBuffer(sample) else { return .noImage }
+                return .frame(image, pts: CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+            }
+            switch step {
+            case .endOfFile:
+                break decoding
+            case .noImage:
+                continue
+            case .frame(let image, let pts):
                 while !isStopping && queuedCount() >= maxQueued {
                     Thread.sleep(forTimeInterval: 0.002)
                 }
@@ -122,8 +147,8 @@ public final class VideoLoopSource: @unchecked Sendable {
                 queued.append(Decoded(time: loopIndex * duration + pts, buffer: image))
                 lock.unlock()
             }
-            reader.cancelReading()
-            loopIndex += 1
         }
+        reader.cancelReading()
+        return true
     }
 }

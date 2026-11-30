@@ -105,18 +105,8 @@ public final class SpikeRunner: @unchecked Sendable {
                 RealtimeThread.promoteCurrentThread()
                 var n = 0
                 while !stopRequested() {
-                    guard paced.waitForRoom(timeoutMs: 100) else { continue }
-                    // One frame at a time: wait until the previous one has reached the card.
-                    if inFlightCount() > 0 {
-                        Thread.sleep(forTimeInterval: 0.0005)
-                        continue
-                    }
-                    if renderFrame(at: Double(n) * frameDuration) {
-                        renderLoopTiming.recordFrame()
-                        n += 1
-                    } else {
-                        Thread.sleep(forTimeInterval: 0.001)
-                    }
+                    let step = autoreleasepool { pacedLoopIteration(paced, frameNumber: &n, frameDuration: frameDuration) }
+                    if case .sleep(let seconds) = step { Thread.sleep(forTimeInterval: seconds) }
                 }
                 loopFinished.signal()
             }
@@ -233,6 +223,20 @@ public final class SpikeRunner: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return stopFlag
+    }
+
+    /// One pass of the paced render loop. Runs inside the loop's per-iteration autorelease pool.
+    private func pacedLoopIteration(_ paced: PacedOutputSink, frameNumber n: inout Int,
+                                    frameDuration: Double) -> RenderLoopStep {
+        guard paced.waitForRoom(timeoutMs: 100) else { return .next }
+        // One frame at a time: wait until the previous one has reached the card.
+        if inFlightCount() > 0 { return .sleep(0.0005) }
+        if renderFrame(at: Double(n) * frameDuration) {
+            renderLoopTiming.recordFrame()
+            n += 1
+            return .next
+        }
+        return .sleep(0.001)
     }
 
     /// Render one frame for video time `t` and hand it to the output when the GPU finishes.

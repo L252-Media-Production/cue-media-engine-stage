@@ -50,4 +50,8 @@ final class DeckLinkOutputSink: PacedOutputSink {
         return "card: scheduled=\(c.scheduled) completed=\(c.completed) late=\(c.displayedLate) "
             + "dropped=\(c.dropped) flushed=\(c.flushed) buffered=\(c.buffered) lowestBuffered=\(low)/\(targetDepth)"
     }
+
+    func diagnosticLines() -> [String] {
+        [bridge.driverSummary()]
+    }
 }

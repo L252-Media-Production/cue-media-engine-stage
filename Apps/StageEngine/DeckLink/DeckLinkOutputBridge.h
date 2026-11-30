@@ -73,6 +73,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// Zero the counters and the low-water mark (call after warm-up).
 - (void)resetStatistics;
 
+/// One report line of driver-call timing since the last reset: time inside ScheduleVideoFrame and
+/// waitForRoomWithTimeout (mean, p99, max), the card's queue level at each submit (mean, min), and the
+/// lateness of displayed frames (completion timestamp from GetFrameCompletionReferenceTimestamp minus
+/// the hardware clock at playback start plus the end of the frame's display slot). Lateness includes a
+/// constant start offset of up to about one frame; its spread and trend are what matter.
+- (NSString *)driverSummary;
+
 @end
 
 NS_ASSUME_NONNULL_END

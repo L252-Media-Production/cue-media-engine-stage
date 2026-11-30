@@ -200,12 +200,16 @@ public final class SpikeRunner: @unchecked Sendable {
     /// One status line per hardware output (card counters, follower skips and repeats).
     private func progressLines(separator: String = "\n") -> String {
         var lines: [String] = []
-        if let paced = output as? PacedOutputSink { lines.append("[\(paced.name)] \(paced.statusSummary())") }
+        if let paced = output as? PacedOutputSink {
+            lines.append("[\(paced.name)] \(paced.statusSummary())")
+            for extra in paced.diagnosticLines() { lines.append("[\(paced.name)] \(extra)") }
+        }
         lock.lock()
         let skips = followerSkips, repeats = followerRepeats
         lock.unlock()
         for (i, follower) in followers.enumerated() {
             lines.append("[\(follower.name)] \(follower.statusSummary()) followerSkipped=\(skips[i]) followerRepeated=\(repeats[i])")
+            for extra in follower.diagnosticLines() { lines.append("[\(follower.name)] \(extra)") }
         }
         return lines.joined(separator: separator)
     }

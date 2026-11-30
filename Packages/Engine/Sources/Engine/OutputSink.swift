@@ -66,4 +66,11 @@ public protocol PacedOutputSink: OutputSink {
 
     /// Short human-readable status for the report (late and dropped counters, queue depth).
     func statusSummary() -> String
+
+    /// Extra report lines printed under the status line (for example driver-call timing). Empty by default.
+    func diagnosticLines() -> [String]
+}
+
+public extension PacedOutputSink {
+    func diagnosticLines() -> [String] { [] }
 }

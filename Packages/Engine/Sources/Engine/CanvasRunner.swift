@@ -101,7 +101,7 @@ public final class CanvasRunner: @unchecked Sendable {
                 let step = min(reportEvery, seconds - elapsed)
                 Thread.sleep(forTimeInterval: step)
                 elapsed += step
-                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(statusLines())") }
+                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(statusLines())\n\(ProcessMemory.reportLine())") }
             }
         } else {
             Thread.sleep(forTimeInterval: seconds)
@@ -113,6 +113,7 @@ public final class CanvasRunner: @unchecked Sendable {
         while Date() < deadline, isInFlight() { Thread.sleep(forTimeInterval: 0.005) }
 
         let status = statusLines(separator: "\n             ")
+        let footprint = ProcessMemory.physicalFootprint()
         for sink in sinks { sink.stop() }
         for source in sources { source.stop() }
 
@@ -125,7 +126,8 @@ public final class CanvasRunner: @unchecked Sendable {
                            gpuMeanMs: gpu.mean, gpuMaxMs: gpu.max,
                            encodeMeanMs: encode.mean, encodeMaxMs: encode.max,
                            skippedTicks: skippedFrames, videoUnderruns: sources.reduce(0) { $0 + $1.underruns },
-                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents())
+                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents(),
+                           memoryFootprint: footprint)
     }
 
     private func statusLines(separator: String = "\n") -> String {

@@ -16,6 +16,8 @@ public struct SpikeReport: CustomStringConvertible {
     public var renderErrors: Int
     /// Late frames in the render loop: (ms since measurement started, interval ms).
     public var renderLoopLate: [(atMs: Double, intervalMs: Double)] = []
+    /// Process physical footprint in bytes when the run ended (nil if it could not be read).
+    public var memoryFootprint: UInt64?
 
     public var description: String {
         func f(_ v: Double) -> String { String(format: "%.3f", v) }
@@ -29,6 +31,7 @@ public struct SpikeReport: CustomStringConvertible {
         gpu        : mean=\(f(gpuMeanMs))ms max=\(f(gpuMaxMs))ms
         cpu encode : mean=\(f(encodeMeanMs))ms max=\(f(encodeMaxMs))ms
         skipped ticks=\(skippedTicks) video underruns=\(videoUnderruns) render errors=\(renderErrors)
+        memory     : \(ProcessMemory.footprintDescription(memoryFootprint))
         late render-loop frames (first 15 of \(renderLoopLate.count)):
         \(lateLines.isEmpty ? "  none" : lateLines)
         """
@@ -154,7 +157,7 @@ public final class SpikeRunner: @unchecked Sendable {
                 let step = min(reportEvery, seconds - elapsed)
                 Thread.sleep(forTimeInterval: step)
                 elapsed += step
-                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(progressLines())") }
+                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(progressLines())\n\(ProcessMemory.reportLine())") }
             }
         } else {
             Thread.sleep(forTimeInterval: seconds)
@@ -175,6 +178,7 @@ public final class SpikeRunner: @unchecked Sendable {
         }
 
         let status = progressLines(separator: "\n             ")
+        let footprint = ProcessMemory.physicalFootprint()
         for follower in followers { follower.stop() }
         output.stop()
         video.stop()
@@ -189,7 +193,8 @@ public final class SpikeRunner: @unchecked Sendable {
                            gpuMeanMs: gpu.mean, gpuMaxMs: gpu.max,
                            encodeMeanMs: encode.mean, encodeMaxMs: encode.max,
                            skippedTicks: skipped, videoUnderruns: video.underruns,
-                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents())
+                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents(),
+                           memoryFootprint: footprint)
     }
 
     /// One status line per hardware output (card counters, follower skips and repeats).

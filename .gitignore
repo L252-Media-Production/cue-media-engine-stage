@@ -23,3 +23,6 @@ vendor/*
 # Local logs
 *.log
 timing-logs/
+
+# Claude Code prompts (kept local, not committed)
+prompts/

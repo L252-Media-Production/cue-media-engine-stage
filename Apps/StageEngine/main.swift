@@ -17,10 +17,12 @@ import Metal
 //                                                  (1080p, 4:2:2); --sdi-buffer N frames of jitter queue (default 2)
 //   Output (any mix):   --decklink INDEX[,INDEX..] SDI outputs, 1080p59.94; the first sets the pace
 //                       --ndi-send NAME            send an NDI stream called NAME
+//                       --fake-outputs N           N software outputs paced like SDI cards (no hardware;
+//                                                  use in place of --decklink, here or with --canvas)
 //   With no output the frames are discarded (a pure render-loop test).
 //   --realtime                                     real-time scheduling for the render thread (fewer late ticks)
 //
-//   Canvas test:  --canvas WxH --decklink A,B,C [--screens "x,y,w,h;x,y,w,h;..."] [--video FILE] [--no-pattern]
+//   Canvas test:  --canvas WxH (--decklink A,B,C | --fake-outputs N) [--screens "x,y,w,h;x,y,w,h;..."] [--video FILE] [--no-pattern]
 //                 [--screen-text] [--no-master 2,3]
 //     Renders one big canvas (for example 5760x1080 or 6000x1920) and sends a 1920x1080 screen cut from it
 //     to every SDI output (the first output sets the pace). Without --screens the screens sit side by side
@@ -47,6 +49,16 @@ let seconds = value(after: "--seconds").flatMap(Double.init) ?? 10.0
 let warmup = value(after: "--warmup").flatMap(Double.init) ?? 2.0
 let reportEvery = value(after: "--report-every").flatMap(Double.init) ?? 0
 RealtimeThread.enabled = arguments.contains("--realtime")   // real-time scheduling for the render thread
+
+/// `--fake-outputs N`: N software paced outputs instead of DeckLink cards (nil when not given).
+func fakeOutputCount() -> Int? {
+    guard arguments.contains("--fake-outputs") else { return nil }
+    guard let n = value(after: "--fake-outputs").flatMap(Int.init), (1...16).contains(n) else {
+        print("--fake-outputs needs a number of outputs from 1 to 16, for example --fake-outputs 6")
+        exit(1)
+    }
+    return n
+}
 
 if arguments.contains("--list-decklink") {
     let devices = DeckLinkOutputBridge.listDevices()
@@ -83,14 +95,26 @@ if let canvasText = value(after: "--canvas") {
             exit(1)
         }
         let canvasW = parts[0], canvasH = parts[1]
-        guard let indexText = value(after: "--decklink") else {
-            print("--canvas needs --decklink with one index per screen, for example --decklink 4,0")
-            exit(1)
-        }
-        let indexes = indexText.split(separator: ",").compactMap { Int($0) }
-        guard !indexes.isEmpty, indexes.count == indexText.split(separator: ",").count else {
-            print("--decklink needs device numbers, for example 4,0 (see --list-decklink)")
-            exit(1)
+        // Outputs: real DeckLink connectors, or software fakes that run the same paced loop with no card.
+        var indexes: [Int] = []
+        let fakeCount = fakeOutputCount()
+        if let fakeCount {
+            guard value(after: "--decklink") == nil else {
+                print("Pass --decklink or --fake-outputs, not both.")
+                exit(1)
+            }
+            indexes = Array(0..<fakeCount)
+        } else {
+            guard let indexText = value(after: "--decklink") else {
+                print("--canvas needs --decklink with one index per screen (for example --decklink 4,0),")
+                print("or --fake-outputs N to run without DeckLink hardware.")
+                exit(1)
+            }
+            indexes = indexText.split(separator: ",").compactMap { Int($0) }
+            guard !indexes.isEmpty, indexes.count == indexText.split(separator: ",").count else {
+                print("--decklink needs device numbers, for example 4,0 (see --list-decklink)")
+                exit(1)
+            }
         }
 
         var screens: [ScreenRegion] = []
@@ -152,7 +176,11 @@ if let canvasText = value(after: "--canvas") {
 
         let depth = value(after: "--depth").flatMap(Int.init) ?? 6
         var sinks: [PacedOutputSink] = []
-        for index in indexes { sinks.append(try DeckLinkOutputSink(deviceIndex: index, depth: depth)) }
+        if fakeCount != nil {
+            for index in indexes { sinks.append(FakePacedOutputSink(index: index + 1, depth: depth)) }
+        } else {
+            for index in indexes { sinks.append(try DeckLinkOutputSink(deviceIndex: index, depth: depth)) }
+        }
 
         let runner = try CanvasRunner(canvasWidth: canvasW, canvasHeight: canvasH, master: master,
                                       screens: screenComps, sinks: sinks)
@@ -166,6 +194,7 @@ if let canvasText = value(after: "--canvas") {
             }
         }
         print("StageEngine canvas: \(canvasW)x\(canvasH) (\(String(format: "%.1f", Double(canvasW * canvasH) / 1_000_000)) MP), background: \(value(after: "--video") ?? "none")")
+        if fakeCount != nil { print("  fake outputs (no hardware): output numbers are NOT card results") }
         for (i, screen) in screenComps.enumerated() {
             print("  screen \(i + 1): \(screen.region) -> \(sinks[i].name)" + (screen.showMaster ? "" : "  (master off)"))
         }
@@ -223,7 +252,14 @@ if hasInput {
 
         // Outputs: SDI first (it sets the pace), then NDI as a follower. NDI alone is clocked by NDI.
         var hardware: [PacedOutputSink] = []
-        if let indexText = value(after: "--decklink") {
+        if let fakeCount = fakeOutputCount() {
+            guard value(after: "--decklink") == nil else {
+                print("Pass --decklink or --fake-outputs, not both.")
+                exit(1)
+            }
+            let depth = value(after: "--depth").flatMap(Int.init) ?? 4
+            for i in 1...fakeCount { hardware.append(FakePacedOutputSink(index: i, depth: depth)) }
+        } else if let indexText = value(after: "--decklink") {
             let indexes = indexText.split(separator: ",").compactMap { Int($0) }
             guard !indexes.isEmpty, indexes.count == indexText.split(separator: ",").count else {
                 print("--decklink needs device numbers, for example 4 or 4,6 (see --list-decklink)")
@@ -241,6 +277,9 @@ if hasInput {
         let runner = try SpikeRunner(source: source, output: primary, followers: followers, targetFPS: 60)
 
         print("StageEngine spike: \(inputLabel)")
+        if hardware.contains(where: { $0 is FakePacedOutputSink }) {
+            print("  fake outputs (no hardware): output numbers are NOT card results")
+        }
         print("  output: \(primary.name)" + followers.map { ", \($0.name)" }.joined())
         print("  \(seconds) s (after \(warmup) s warm-up), 1920x1080")
         let report = try runner.run(seconds: seconds, warmup: warmup, reportEvery: reportEvery)

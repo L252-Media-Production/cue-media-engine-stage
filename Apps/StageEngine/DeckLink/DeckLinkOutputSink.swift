@@ -58,4 +58,19 @@ final class DeckLinkOutputSink: PacedOutputSink {
     func diagnosticLines() -> [String] {
         [bridge.driverSummary()]
     }
+
+    func healthSample() -> OutputHealthSample? {
+        let c = bridge.counters()
+        return OutputHealthSample(scheduled: c.scheduled, completed: c.completed, late: c.displayedLate,
+                                  dropped: c.dropped, buffered: Int(c.buffered),
+                                  latenessMs: c.hasLateness ? c.lastLatenessMs : nil,
+                                  playbackStarts: c.playbackStarts)
+    }
+
+    func recoverFromOverload() -> Int? {
+        let queued = bridge.recoverFromOverload()
+        return queued < 0 ? nil : queued
+    }
+
+    var recoveredFrames: UInt64 { bridge.counters().recovered }
 }

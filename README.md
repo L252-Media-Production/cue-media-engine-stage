@@ -45,10 +45,12 @@ The common ones:
 --sdi-in 0 --sdi-buffer 2                    use an SDI input as the video source
 --ndi-list, --ndi-in NAME, --ndi-send NAME   NDI discovery, receive and send
 --realtime                                   real-time scheduling for the render thread
+--overload-handling on|off                   recover outputs that fall behind (default on)
 ```
 
 Each run ends with a report of frame timing, GPU and CPU-encode time, skipped ticks and video underruns, plus
-the card's own late and dropped counters when SDI is used. Run the package tests (they include a Metal shader
+the card's own late and dropped counters when SDI is used, and a `health:` line (healthy, degraded or
+overloaded per output; see "Overload handling" in [docs/engine-spike-results.md](docs/engine-spike-results.md)). Run the package tests (they include a Metal shader
 smoke test) with `swift test --package-path Packages/Engine`.
 
 SDK and driver notes (including why the bridge uses the v14.2.1 DeckLink interfaces) are in

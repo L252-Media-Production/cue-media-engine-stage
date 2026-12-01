@@ -19,6 +19,9 @@ import Metal
 //                       --ndi-send NAME            send an NDI stream called NAME
 //                       --fake-outputs N           N software outputs paced like SDI cards (no hardware;
 //                                                  use in place of --decklink, here or with --canvas)
+//                       --fake-slow-factor F       with --fake-slow-outputs: those fakes show a frame every
+//                                                  F frame times (1.2 = 20% slower than real time; default 1.0)
+//                       --fake-slow-outputs I,J    which fakes are slow, 0-based (0 = the first output)
 //   With no output the frames are discarded (a pure render-loop test).
 //   --realtime                                     real-time scheduling for the render thread (fewer late ticks)
 //
@@ -32,6 +35,10 @@ import Metal
 //     the master off on screen 2, so it shows only its own layers.
 //
 //   Options: --seconds N  --warmup N  --depth N (SDI queue, default 4)  --report-every N
+//            --overload-handling on|off   on (default): an output that falls behind is recovered (queue
+//                                         flushed, playback restarted) and stops pacing the render loop;
+//                                         off: the first output paces the loop and nothing is recovered,
+//                                         as before. Either way the report prints a "health:" line.
 //
 //   DeckLink experiments (four outputs on one card; defaults are today's behaviour):
 //     --decklink-frames wrap|create|alloc   how frames reach the card: wrap the compositor's buffer (default),
@@ -73,6 +80,54 @@ func fakeOutputCount() -> Int? {
         exit(1)
     }
     return n
+}
+
+/// `--fake-outputs N` with `--fake-slow-factor F --fake-slow-outputs I,J`: N fakes, the listed ones
+/// (0-based) slowed down by F. Exits with a message on bad values.
+func makeFakeOutputs(count: Int, depth: Int) -> [FakePacedOutputSink] {
+    var factor = 1.0
+    if arguments.contains("--fake-slow-factor") {
+        guard let f = value(after: "--fake-slow-factor").flatMap(Double.init), f >= 0.5, f <= 4 else {
+            print("--fake-slow-factor needs a number from 0.5 to 4, for example 1.2")
+            exit(1)
+        }
+        factor = f
+    }
+    var slow = Set<Int>()
+    if arguments.contains("--fake-slow-outputs") {
+        let text = value(after: "--fake-slow-outputs") ?? ""
+        let list = text.split(separator: ",").compactMap { Int($0) }
+        guard !list.isEmpty, list.count == text.split(separator: ",").count, list.allSatisfy({ (0..<count).contains($0) }) else {
+            print("--fake-slow-outputs needs output numbers from 0 to \(count - 1), for example 0 or 0,2")
+            exit(1)
+        }
+        slow = Set(list)
+    }
+    return (0..<count).map { i in
+        FakePacedOutputSink(index: i + 1, depth: depth, slowFactor: slow.contains(i) ? factor : 1.0)
+    }
+}
+
+/// The slow-fake flags only apply to --fake-outputs.
+func rejectFakeSlowFlagsWithoutFakes() {
+    for flag in ["--fake-slow-factor", "--fake-slow-outputs"] where arguments.contains(flag) {
+        print("\(flag) applies to --fake-outputs only.")
+        exit(1)
+    }
+}
+
+/// `--overload-handling on|off` (default on). See `OverloadOptions`.
+func overloadOptions() -> OverloadOptions {
+    var options = OverloadOptions()
+    guard arguments.contains("--overload-handling") else { return options }
+    switch value(after: "--overload-handling") {
+    case "on": options.enabled = true
+    case "off": options.enabled = false
+    default:
+        print("--overload-handling needs on or off")
+        exit(1)
+    }
+    return options
 }
 
 /// `--decklink-frames wrap|create|alloc` (default wrap). See `DLFrameMode` in DeckLinkOutputBridge.h.
@@ -265,8 +320,9 @@ if let canvasText = value(after: "--canvas") {
         var sinks: [PacedOutputSink] = []
         if fakeCount != nil {
             rejectDeckLinkFlagsWithFakes()
-            for index in indexes { sinks.append(FakePacedOutputSink(index: index + 1, depth: depth)) }
+            sinks = makeFakeOutputs(count: indexes.count, depth: depth)
         } else {
+            rejectFakeSlowFlagsWithoutFakes()
             let frameMode = decklinkFrameMode()
             let startGroup = decklinkStartGroup()
             print("decklink experiment: frames=\(frameModeName(frameMode)) start=\(startGroup == nil ? "independent" : "together")")
@@ -277,7 +333,7 @@ if let canvasText = value(after: "--canvas") {
         }
 
         let runner = try CanvasRunner(canvasWidth: canvasW, canvasHeight: canvasH, master: master,
-                                      screens: screenComps, sinks: sinks)
+                                      screens: screenComps, sinks: sinks, overload: overloadOptions())
         if !screenTexts.isEmpty {
             let texts = screenTexts
             runner.willRender = { _, t in
@@ -353,8 +409,9 @@ if hasInput {
             }
             rejectDeckLinkFlagsWithFakes()
             let depth = value(after: "--depth").flatMap(Int.init) ?? 4
-            for i in 1...fakeCount { hardware.append(FakePacedOutputSink(index: i, depth: depth)) }
+            hardware = makeFakeOutputs(count: fakeCount, depth: depth)
         } else if let indexText = value(after: "--decklink") {
+            rejectFakeSlowFlagsWithoutFakes()
             let indexes = indexText.split(separator: ",").compactMap { Int($0) }
             guard !indexes.isEmpty, indexes.count == indexText.split(separator: ",").count else {
                 print("--decklink needs device numbers, for example 4 or 4,6 (see --list-decklink)")
@@ -375,7 +432,8 @@ if hasInput {
 
         let primary: OutputSink = hardware.first ?? NullOutputSink(name: "null", targetFPS: 60)
         let followers = Array(hardware.dropFirst())
-        let runner = try SpikeRunner(source: source, output: primary, followers: followers, targetFPS: 60)
+        let runner = try SpikeRunner(source: source, output: primary, followers: followers, targetFPS: 60,
+                                     overload: overloadOptions())
 
         print("StageEngine spike: \(inputLabel)")
         if hardware.contains(where: { $0 is FakePacedOutputSink }) {

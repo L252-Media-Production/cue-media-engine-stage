@@ -16,7 +16,8 @@ public struct OverloadOptions: Sendable {
     /// The pacing output may hold the loop back for one frame time plus this (ms) before the loop
     /// renders without it.
     public var pacerMarginMs = 8.0
-    /// A pacing output that misses that deadline twice in a row is passed over for this long (s).
+    /// A pacing output that misses that deadline twice in a row without finishing a single frame in
+    /// between (it is not consuming at all) is passed over for this long (s).
     public var stalledPacerRetry = 1.0
 
     public init() {}
@@ -38,8 +39,9 @@ public enum PacerDecision: Equatable {
 ///
 /// Pacing (when enabled): the loop is paced by the first output that is not `overloaded` and has not
 /// stalled. Each wait for room is bounded to one frame time plus `pacerMarginMs` after the previous
-/// render, so a stuck output can hold the others back by at most that much for one frame; after two
-/// misses in a row it is passed over for `stalledPacerRetry`. With no output fit to pace, the loop runs
+/// render; on a miss the frame is rendered anyway and the pacing output gets it under the follower
+/// rules. An output that misses twice in a row without finishing a frame in between (stuck, not just
+/// a frame ahead after taking over the pace) is passed over for `stalledPacerRetry`. With no output fit to pace, the loop runs
 /// from the monotonic clock at the outputs' frame rate. Only outputs that report a `healthSample`
 /// (hardware-clocked SDI outputs and the fakes) can pace; if the first output does not (NDI on its own),
 /// the supervisor keeps the legacy pacing.
@@ -62,6 +64,8 @@ public final class OutputSupervisor: @unchecked Sendable {
     private var lastSample: [OutputHealthSample?]
     private var stalledUntil: [Double]
     private var missedDeadlines: [Int]
+    /// Frames finished (completed + late + dropped) by each output at its last missed deadline.
+    private var progressAtMiss: [UInt64?]
     private var pacer: Int?
     private var lastRender: Double?
     private var lastCheck = -Double.infinity
@@ -87,6 +91,7 @@ public final class OutputSupervisor: @unchecked Sendable {
         lastSample = Array(repeating: nil, count: sinks.count)
         stalledUntil = Array(repeating: -Double.infinity, count: sinks.count)
         missedDeadlines = Array(repeating: 0, count: sinks.count)
+        progressAtMiss = Array(repeating: nil, count: sinks.count)
         legacy = !options.enabled || !monitored[0]
         pacer = 0
     }
@@ -119,21 +124,30 @@ public final class OutputSupervisor: @unchecked Sendable {
         if sinks[p].waitForRoom(timeoutMs: timeoutMs) {
             lock.lock()
             missedDeadlines[p] = 0
+            progressAtMiss[p] = nil
             lock.unlock()
             return .render(pacer: p)
         }
+        let progress = sinks[p].healthSample().map { $0.completed + $0.late + $0.dropped }
         lock.lock()
         pacerTimeouts += 1
-        missedDeadlines[p] += 1
+        // A miss counts towards "stalled" only if the output finished nothing since its previous miss.
+        if let progress, let before = progressAtMiss[p], progress == before {
+            missedDeadlines[p] += 1
+        } else {
+            missedDeadlines[p] = 1
+        }
+        progressAtMiss[p] = progress
         let stalled = missedDeadlines[p] >= 2
         if stalled {
             stalledUntil[p] = now + options.stalledPacerRetry
             missedDeadlines[p] = 0
+            progressAtMiss[p] = nil
         }
         lock.unlock()
         if stalled {
-            log("pacer: [\(labels[p])] gave no room within one frame + \(options.pacerMarginMs) ms twice in a row; "
-                + "passed over for \(options.stalledPacerRetry) s")
+            log("pacer: [\(labels[p])] finished no frame across two missed deadlines (one frame + "
+                + "\(options.pacerMarginMs) ms each); passed over for \(options.stalledPacerRetry) s")
         }
         return .render(pacer: nil)
     }

@@ -63,7 +63,8 @@ final class DeckLinkOutputSink: PacedOutputSink {
         let c = bridge.counters()
         return OutputHealthSample(scheduled: c.scheduled, completed: c.completed, late: c.displayedLate,
                                   dropped: c.dropped, buffered: Int(c.buffered),
-                                  latenessMs: c.hasLateness ? c.lastLatenessMs : nil)
+                                  latenessMs: c.hasLateness ? c.lastLatenessMs : nil,
+                                  playbackStarts: c.playbackStarts)
     }
 
     func recoverFromOverload() -> Int? {

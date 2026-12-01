@@ -52,6 +52,8 @@ final class FakePacedOutputSink: PacedOutputSink {
     /// Uptime (ns) of slot 0's start: when the clock started.
     private var playStartNs: UInt64 = 0
     private var lastLatenessMs: Double?
+    /// Clock starts (first start plus restarts after recoveries), reported as `playbackStarts`.
+    private var playbackStarts: UInt64 = 0
     /// Bumped on every clock start, so a tick from a cancelled timer is ignored.
     private var generation: UInt64 = 0
     private let frameNs: UInt64
@@ -148,7 +150,7 @@ final class FakePacedOutputSink: PacedOutputSink {
         lock.lock()
         defer { lock.unlock() }
         return OutputHealthSample(scheduled: scheduled, completed: completed, late: late, dropped: 0,
-                                  buffered: queue.count, latenessMs: lastLatenessMs)
+                                  buffered: queue.count, latenessMs: lastLatenessMs, playbackStarts: playbackStarts)
     }
 
     func recoverFromOverload() -> Int? {
@@ -184,6 +186,7 @@ final class FakePacedOutputSink: PacedOutputSink {
         generation &+= 1
         let gen = generation
         playStartNs = DispatchTime.now().uptimeNanoseconds
+        playbackStarts += 1
         clock = timer
         lock.unlock()
         timer.schedule(deadline: .now() + .nanoseconds(interval), repeating: .nanoseconds(interval),

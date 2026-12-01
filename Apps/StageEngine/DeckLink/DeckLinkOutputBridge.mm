@@ -38,6 +38,7 @@ static NSError *DLMakeError(NSInteger code, NSString *message) {
 @property (nonatomic, readwrite) uint64_t recoveries;
 @property (nonatomic, readwrite) double lastLatenessMs;
 @property (nonatomic, readwrite) BOOL hasLateness;
+@property (nonatomic, readwrite) uint64_t playbackStarts;
 @end
 @implementation DLOutputCounters
 @end
@@ -418,12 +419,16 @@ private:
     uint64_t _stopRequestedNs;              // when (guarded by _submitLock)
     std::atomic<int64_t> _lastLatenessNs;   // lateness of the newest displayed frame
     std::atomic<bool> _haveLastLateness;
+    std::atomic<uint64_t> _playbackStarts;  // StartScheduledPlayback successes (first start + restarts)
+    std::atomic<int64_t> _latenessBaselineNs; // lateness of the first displayed frame after the latest start
+    std::atomic<bool> _haveLatenessBaseline;
 
     // Driver-call timing (task: why four outputs on one card fail). Preallocated, lock-free.
     DLHistogram *_scheduleTime;   // time inside ScheduleVideoFrame
     DLHistogram *_waitTime;       // time inside waitForRoomWithTimeout (lead output only)
     DLStat *_bufferedAtSubmit;    // GetBufferedVideoFrameCount just before each ScheduleVideoFrame
     DLStat *_lateness;            // completion timestamp minus expected completion, ns (displayed frames)
+    DLStat *_relLateness;         // the same minus the baseline of the current playback start, ns
     // Frames on the card: key = the frame object we scheduled, value = the end of its display slot in
     // stream time (ns), so the completion callback can compute lateness.
     DLSlotPool *_inFlight;
@@ -538,10 +543,14 @@ private:
     _stopRequestedNs = 0;
     _lastLatenessNs = 0;
     _haveLastLateness = false;
+    _playbackStarts = 0;
+    _latenessBaselineNs = 0;
+    _haveLatenessBaseline = false;
     _scheduleTime = dl_histogram_create();
     _waitTime = dl_histogram_create();
     _bufferedAtSubmit = dl_stat_create();
     _lateness = dl_stat_create();
+    _relLateness = dl_stat_create();
     _inFlight = dl_slots_create(DL_SLOT_POOL_MAX);
     _untracked = 0;
     _startHardwareNs = 0;
@@ -919,6 +928,8 @@ static bool gClockTablePrinted = false;
         return false;
     }
     _playing = true;
+    _haveLatenessBaseline = false;   // new start clock, new offset: the next displayed frame is the baseline
+    _playbackStarts++;
     [self noteStartClock];
     return true;
 }
@@ -1002,6 +1013,11 @@ static bool gClockTablePrinted = false;
             _output->GetFrameCompletionReferenceTimestamp(frame, kNanoseconds, &doneNs) == S_OK) {
             int64_t lateness = doneNs - (_startHardwareNs + dl_slots_value(_inFlight, slot));
             dl_stat_record(_lateness, lateness);
+            if (!_haveLatenessBaseline) {
+                _latenessBaselineNs = lateness;
+                _haveLatenessBaseline = true;
+            }
+            dl_stat_record(_relLateness, lateness - _latenessBaselineNs.load());
             _lastLatenessNs = lateness;
             _haveLastLateness = true;
         }
@@ -1094,6 +1110,7 @@ static bool gClockTablePrinted = false;
     c.recoveries = _recoveries;
     c.hasLateness = _haveLastLateness;
     c.lastLatenessMs = (double)_lastLatenessNs.load() / 1e6;
+    c.playbackStarts = _playbackStarts;
     return c;
 }
 
@@ -1105,6 +1122,7 @@ static bool gClockTablePrinted = false;
     dl_histogram_reset(_waitTime);
     dl_stat_reset(_bufferedAtSubmit);
     dl_stat_reset(_lateness);
+    dl_stat_reset(_relLateness);
     dl_histogram_reset(_copyTime);
     _ringEmpty = 0;
     _untracked = 0;
@@ -1115,6 +1133,7 @@ static bool gClockTablePrinted = false;
     DLHistogramSummary wait = dl_histogram_summary(_waitTime, 0.99);
     DLStatSummary buffered = dl_stat_summary(_bufferedAtSubmit);
     DLStatSummary late = dl_stat_summary(_lateness);
+    DLStatSummary rel = dl_stat_summary(_relLateness);
     NSMutableString *line = [NSMutableString stringWithFormat:
         @"driver: schedule mean=%.3fms p99=%.3fms max=%.3fms", sched.meanMs, sched.percentileMs, sched.maxMs];
     if (wait.count > 0) {
@@ -1127,11 +1146,13 @@ static bool gClockTablePrinted = false;
     } else {
         [line appendString:@" buffered n/a"];
     }
-    if (late.count > 0) {
-        [line appendFormat:@" lateness mean=%+.3fms min=%+.3fms max=%+.3fms (n=%llu)",
-         late.mean / 1e6, (double)late.min / 1e6, (double)late.max / 1e6, (unsigned long long)late.count];
+    // Relative to the first displayed frame after the latest playback start (the absolute figure carries a
+    // constant clock offset of hours on the Studio); the absolute mean follows for clock diagnostics only.
+    if (rel.count > 0) {
+        [line appendFormat:@" lateness rel mean=%+.3fms min=%+.3fms max=%+.3fms (n=%llu) abs mean=%+.3fms",
+         rel.mean / 1e6, (double)rel.min / 1e6, (double)rel.max / 1e6, (unsigned long long)rel.count, late.mean / 1e6];
     } else {
-        [line appendString:@" lateness n/a"];
+        [line appendString:@" lateness rel n/a"];
     }
     if (_frameMode != DLFrameModeWrap) {
         DLHistogramSummary copy = dl_histogram_summary(_copyTime, 0.99);
@@ -1156,6 +1177,7 @@ static bool gClockTablePrinted = false;
     dl_histogram_destroy(_waitTime);
     dl_stat_destroy(_bufferedAtSubmit);
     dl_stat_destroy(_lateness);
+    dl_stat_destroy(_relLateness);
     dl_slots_destroy(_inFlight);
     dl_histogram_destroy(_copyTime);
     [self releaseRing];

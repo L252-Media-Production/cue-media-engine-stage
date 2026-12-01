@@ -44,8 +44,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// Overload recoveries (`recoverFromOverload`) since the last reset.
 @property (nonatomic, readonly) uint64_t recoveries;
 /// Lateness of the most recently displayed frame, in ms (see `driverSummary`); valid when `hasLateness`.
+/// ABSOLUTE: it carries a constant offset between the sub-device's clocks (about 1.25e8 ms on the Studio),
+/// so only its change within one playback start means anything. Never compare it with a threshold.
 @property (nonatomic, readonly) double lastLatenessMs;
 @property (nonatomic, readonly) BOOL hasLateness;
+/// Times scheduled playback started (first start plus every restart after a recovery). Each start takes a
+/// new start clock, so the lateness offset changes with it.
+@property (nonatomic, readonly) uint64_t playbackStarts;
 @end
 
 /// How frames reach the card (`--decklink-frames`). An experiment for the four-outputs-per-card limit;
@@ -125,8 +130,10 @@ typedef NS_ENUM(NSInteger, DLFrameMode) {
 /// One report line of driver-call timing since the last reset: time inside ScheduleVideoFrame and
 /// waitForRoomWithTimeout (mean, p99, max), the card's queue level at each submit (mean, min), and the
 /// lateness of displayed frames (completion timestamp from GetFrameCompletionReferenceTimestamp minus
-/// the hardware clock at playback start plus the end of the frame's display slot). Lateness includes a
-/// constant start offset of up to about one frame; its spread and trend are what matter.
+/// the hardware clock at playback start plus the end of the frame's display slot). The lateness is printed
+/// relative to the first displayed frame after the latest playback start (`lateness rel ...`, near 0 on a
+/// healthy output); the absolute mean follows as `abs mean=` for clock diagnostics only (on the Studio it
+/// is a constant of about 1.25e8 ms per sub-device and means nothing as "how late").
 - (NSString *)driverSummary;
 
 @end

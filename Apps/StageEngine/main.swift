@@ -32,6 +32,10 @@ import Metal
 //     the master off on screen 2, so it shows only its own layers.
 //
 //   Options: --seconds N  --warmup N  --depth N (SDI queue, default 4)  --report-every N
+//            --overload-handling on|off   on (default): an output that falls behind is recovered (queue
+//                                         flushed, playback restarted) and stops pacing the render loop;
+//                                         off: the first output paces the loop and nothing is recovered,
+//                                         as before. Either way the report prints a "health:" line.
 //
 //   DeckLink experiments (four outputs on one card; defaults are today's behaviour):
 //     --decklink-frames wrap|create|alloc   how frames reach the card: wrap the compositor's buffer (default),
@@ -73,6 +77,20 @@ func fakeOutputCount() -> Int? {
         exit(1)
     }
     return n
+}
+
+/// `--overload-handling on|off` (default on). See `OverloadOptions`.
+func overloadOptions() -> OverloadOptions {
+    var options = OverloadOptions()
+    guard arguments.contains("--overload-handling") else { return options }
+    switch value(after: "--overload-handling") {
+    case "on": options.enabled = true
+    case "off": options.enabled = false
+    default:
+        print("--overload-handling needs on or off")
+        exit(1)
+    }
+    return options
 }
 
 /// `--decklink-frames wrap|create|alloc` (default wrap). See `DLFrameMode` in DeckLinkOutputBridge.h.
@@ -277,7 +295,7 @@ if let canvasText = value(after: "--canvas") {
         }
 
         let runner = try CanvasRunner(canvasWidth: canvasW, canvasHeight: canvasH, master: master,
-                                      screens: screenComps, sinks: sinks)
+                                      screens: screenComps, sinks: sinks, overload: overloadOptions())
         if !screenTexts.isEmpty {
             let texts = screenTexts
             runner.willRender = { _, t in
@@ -375,7 +393,8 @@ if hasInput {
 
         let primary: OutputSink = hardware.first ?? NullOutputSink(name: "null", targetFPS: 60)
         let followers = Array(hardware.dropFirst())
-        let runner = try SpikeRunner(source: source, output: primary, followers: followers, targetFPS: 60)
+        let runner = try SpikeRunner(source: source, output: primary, followers: followers, targetFPS: 60,
+                                     overload: overloadOptions())
 
         print("StageEngine spike: \(inputLabel)")
         if hardware.contains(where: { $0 is FakePacedOutputSink }) {

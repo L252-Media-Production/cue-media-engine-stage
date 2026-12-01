@@ -38,6 +38,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// Lowest queue level seen since the last reset (UINT32_MAX if never sampled). The closer to 0, the
 /// closer the output came to running dry.
 @property (nonatomic, readonly) uint32_t minBuffered;
+/// Frames skipped by overload recoveries: flushed by StopScheduledPlayback while the output was running,
+/// plus submits refused while playback was stopping. Not included in `flushed`.
+@property (nonatomic, readonly) uint64_t recovered;
+/// Overload recoveries (`recoverFromOverload`) since the last reset.
+@property (nonatomic, readonly) uint64_t recoveries;
+/// Lateness of the most recently displayed frame, in ms (see `driverSummary`); valid when `hasLateness`.
+@property (nonatomic, readonly) double lastLatenessMs;
+@property (nonatomic, readonly) BOOL hasLateness;
 @end
 
 /// How frames reach the card (`--decklink-frames`). An experiment for the four-outputs-per-card limit;
@@ -101,6 +109,13 @@ typedef NS_ENUM(NSInteger, DLFrameMode) {
 - (BOOL)waitForRoomWithTimeout:(NSInteger)milliseconds;
 
 - (void)stop;
+
+/// Overload recovery: StopScheduledPlayback(0) (the driver flushes every queued frame, reported as
+/// `recovered`), then the next `depth` submits pre-roll again from stream time 0 and playback restarts,
+/// exactly as at the first start. Submits made before the driver reports ScheduledPlaybackHasStopped
+/// are refused and counted as `recovered`. Returns the frames that were queued, or -1 if the output was
+/// not playing.
+- (NSInteger)recoverFromOverload;
 
 - (DLOutputCounters *)counters;
 

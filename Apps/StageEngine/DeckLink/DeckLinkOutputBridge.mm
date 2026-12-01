@@ -34,6 +34,10 @@ static NSError *DLMakeError(NSInteger code, NSString *message) {
 @property (nonatomic, readwrite) uint64_t flushed;
 @property (nonatomic, readwrite) uint32_t buffered;
 @property (nonatomic, readwrite) uint32_t minBuffered;
+@property (nonatomic, readwrite) uint64_t recovered;
+@property (nonatomic, readwrite) uint64_t recoveries;
+@property (nonatomic, readwrite) double lastLatenessMs;
+@property (nonatomic, readwrite) BOOL hasLateness;
 @end
 @implementation DLOutputCounters
 @end
@@ -260,6 +264,7 @@ private:
 
 @interface DeckLinkOutputBridge ()
 - (void)frameCompleted:(IDeckLinkVideoFrame_v14_2_1 *)frame result:(BMDOutputFrameCompletionResult)result;
+- (void)playbackStopped;
 - (bool)startPlaybackForGroupWithHostTime:(uint64_t *)hostNs;
 - (void)afterPlaybackStarted;
 - (NSString *)startSummary;
@@ -378,7 +383,10 @@ public:
         [mOwner frameCompleted:frame result:result];
         return S_OK;
     }
-    HRESULT ScheduledPlaybackHasStopped() override { return S_OK; }
+    HRESULT ScheduledPlaybackHasStopped() override {
+        [mOwner playbackStopped];
+        return S_OK;
+    }
 
 private:
     ~OutputCallback() {}
@@ -403,6 +411,13 @@ private:
 
     std::atomic<uint64_t> _scheduled, _completed, _late, _dropped, _flushed;
     std::atomic<uint32_t> _minBuffered;
+
+    // Overload recovery (recoverFromOverload).
+    std::atomic<uint64_t> _recovered, _recoveries;
+    std::atomic<bool> _awaitingStop;        // StopScheduledPlayback called, ScheduledPlaybackHasStopped not seen yet
+    uint64_t _stopRequestedNs;              // when (guarded by _submitLock)
+    std::atomic<int64_t> _lastLatenessNs;   // lateness of the newest displayed frame
+    std::atomic<bool> _haveLastLateness;
 
     // Driver-call timing (task: why four outputs on one card fail). Preallocated, lock-free.
     DLHistogram *_scheduleTime;   // time inside ScheduleVideoFrame
@@ -518,6 +533,11 @@ private:
     _nextFrame = 0;
     _scheduled = _completed = _late = _dropped = _flushed = 0;
     _minBuffered = UINT32_MAX;
+    _recovered = _recoveries = 0;
+    _awaitingStop = false;
+    _stopRequestedNs = 0;
+    _lastLatenessNs = 0;
+    _haveLastLateness = false;
     _scheduleTime = dl_histogram_create();
     _waitTime = dl_histogram_create();
     _bufferedAtSubmit = dl_stat_create();
@@ -829,6 +849,18 @@ static bool gClockTablePrinted = false;
     {
         std::lock_guard<std::mutex> guard(_submitLock);
 
+        if (_awaitingStop) {
+            // Recovering: the driver has not reported ScheduledPlaybackHasStopped yet. Scheduling now
+            // could land in the old stream, so skip this frame. Give up waiting after 500 ms (logged).
+            if (NowNs() - _stopRequestedNs < 500 * NSEC_PER_MSEC) {
+                _recovered++;
+                return NO;
+            }
+            _awaitingStop = false;
+            printf("decklink overload [index %ld] %s: no ScheduledPlaybackHasStopped 500 ms after "
+                   "StopScheduledPlayback; scheduling again anyway\n", (long)_deviceIndex, _deviceName.UTF8String);
+        }
+
         HRESULT hr;
         if (_frameMode == DLFrameModeWrap) {
             PixelBufferFrame *frame = new PixelBufferFrame(pixelBuffer);
@@ -968,7 +1000,10 @@ static bool gClockTablePrinted = false;
         BMDTimeValue doneNs = 0;
         if (displayed && _haveStartClock &&
             _output->GetFrameCompletionReferenceTimestamp(frame, kNanoseconds, &doneNs) == S_OK) {
-            dl_stat_record(_lateness, doneNs - (_startHardwareNs + dl_slots_value(_inFlight, slot)));
+            int64_t lateness = doneNs - (_startHardwareNs + dl_slots_value(_inFlight, slot));
+            dl_stat_record(_lateness, lateness);
+            _lastLatenessNs = lateness;
+            _haveLastLateness = true;
         }
         dl_slots_set_key(_inFlight, slot, nullptr);
         dl_slots_release(_inFlight, slot);
@@ -983,10 +1018,44 @@ static bool gClockTablePrinted = false;
         case bmdOutputFrameCompleted: _completed++; break;
         case bmdOutputFrameDisplayedLate: _late++; break;
         case bmdOutputFrameDropped: _dropped++; break;
-        case bmdOutputFrameFlushed: _flushed++; break;
+        case bmdOutputFrameFlushed:
+            // While the output runs, only a recovery flushes; stop() clears _started before it stops playback.
+            if (_started) _recovered++; else _flushed++;
+            break;
         default: break;
     }
     dispatch_semaphore_signal(_roomSignal);
+}
+
+- (void)playbackStopped {
+    _awaitingStop = false;
+    dispatch_semaphore_signal(_roomSignal);
+}
+
+- (NSInteger)recoverFromOverload {
+    if (!_started) return -1;
+    std::lock_guard<std::mutex> guard(_submitLock);
+    if (!_playing || _awaitingStop) return -1;
+    uint32_t buffered = 0;
+    _output->GetBufferedVideoFrameCount(&buffered);
+    _awaitingStop = true;
+    _stopRequestedNs = NowNs();
+    BMDTimeValue actualStop = 0;
+    HRESULT hr = _output->StopScheduledPlayback(0, &actualStop, _timeScale);
+    if (hr != S_OK) {
+        _awaitingStop = false;
+        printf("decklink overload [index %ld] %s: StopScheduledPlayback failed (0x%08X); not recovered\n",
+               (long)_deviceIndex, _deviceName.UTF8String, (unsigned)hr);
+        return -1;
+    }
+    // Same state as before the first start: the next `depth` submits pre-roll from stream time 0 and
+    // submitFrame starts playback again (startPlaybackLocked also takes a new start clock for lateness).
+    _playing = false;
+    _haveStartClock = false;
+    _haveLastLateness = false;
+    _nextFrame = 0;
+    _recoveries++;
+    return (NSInteger)buffered;
 }
 
 - (void)stop {
@@ -1021,11 +1090,16 @@ static bool gClockTablePrinted = false;
     }
     c.buffered = buffered;
     c.minBuffered = _minBuffered;
+    c.recovered = _recovered;
+    c.recoveries = _recoveries;
+    c.hasLateness = _haveLastLateness;
+    c.lastLatenessMs = (double)_lastLatenessNs.load() / 1e6;
     return c;
 }
 
 - (void)resetStatistics {
     _scheduled = _completed = _late = _dropped = _flushed = 0;
+    _recovered = _recoveries = 0;
     _minBuffered = UINT32_MAX;
     dl_histogram_reset(_scheduleTime);
     dl_histogram_reset(_waitTime);
@@ -1120,6 +1194,7 @@ static bool gClockTablePrinted = false;
 - (BOOL)submitFrame:(CVPixelBufferRef)pixelBuffer { return NO; }
 - (BOOL)waitForRoomWithTimeout:(NSInteger)milliseconds { return NO; }
 - (void)stop {}
+- (NSInteger)recoverFromOverload { return -1; }
 - (DLOutputCounters *)counters { return [[DLOutputCounters alloc] init]; }
 - (void)resetStatistics {}
 - (NSString *)driverSummary { return @"driver: n/a (built without the DeckLink SDK)"; }

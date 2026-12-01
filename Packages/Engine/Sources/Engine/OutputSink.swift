@@ -69,8 +69,24 @@ public protocol PacedOutputSink: OutputSink {
 
     /// Extra report lines printed under the status line (for example driver-call timing). Empty by default.
     func diagnosticLines() -> [String]
+
+    /// The counters `OutputHealthMonitor` needs, or nil if this output does not report them (the
+    /// output is then not monitored or recovered). Nil by default.
+    func healthSample() -> OutputHealthSample?
+
+    /// Bring an overloaded output back to real time: drop what is queued, stop playback, and start
+    /// again from a fresh pre-roll on the following submits. Returns the number of frames that were
+    /// queued, or nil if the output cannot recover (not playing, or not supported). Nil by default.
+    func recoverFromOverload() -> Int?
+
+    /// Frames skipped by recoveries since the last reset (flushed, or not scheduled while the output
+    /// restarted). 0 by default.
+    var recoveredFrames: UInt64 { get }
 }
 
 public extension PacedOutputSink {
     func diagnosticLines() -> [String] { [] }
+    func healthSample() -> OutputHealthSample? { nil }
+    func recoverFromOverload() -> Int? { nil }
+    var recoveredFrames: UInt64 { 0 }
 }

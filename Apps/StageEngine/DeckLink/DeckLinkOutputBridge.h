@@ -7,6 +7,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// The output frame rate (1080p only), one per run. Matches `OutputFrameRate` in the Engine package.
+typedef NS_ENUM(NSInteger, DLOutputRate) {
+    DLOutputRate5994 = 0,   // bmdModeHD1080p5994
+    DLOutputRate2997 = 1,   // bmdModeHD1080p2997
+    DLOutputRate30 = 2,     // bmdModeHD1080p30
+};
+
 /// One DeckLink device as the driver lists it. On a Duo 2 each SDI connector is its own device.
 @interface DLDeviceInfo : NSObject
 @property (nonatomic, readonly) NSInteger index;
@@ -18,6 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL canInput;
 /// The device accepts 1080p59.94 output with 8-bit YUV frames.
 @property (nonatomic, readonly) BOOL supports1080p5994;
+/// The same for 1080p29.97 and 1080p30 (8-bit YUV).
+@property (nonatomic, readonly) BOOL supports1080p2997;
+@property (nonatomic, readonly) BOOL supports1080p30;
 /// What the hardware can do on this connector: "capture", "playback", both, or "unknown".
 @property (nonatomic, copy, readonly) NSString *ioSupport;
 /// Result code from asking the device for its output interface (0 = success).
@@ -77,7 +87,7 @@ typedef NS_ENUM(NSInteger, DLFrameMode) {
 @interface DLStartGroup : NSObject
 @end
 
-/// Scheduled 1080p59.94 video output on one DeckLink connector.
+/// Scheduled 1080p video output (59.94, 29.97 or 30) on one DeckLink connector.
 ///
 /// Frames are scheduled ahead of time on the card's own clock. `depth` frames are queued before
 /// playback starts, and `waitForRoomWithTimeout:` blocks until the card has consumed one, which
@@ -94,6 +104,16 @@ typedef NS_ENUM(NSInteger, DLFrameMode) {
                                        depth:(NSInteger)depth
                                    frameMode:(DLFrameMode)frameMode
                                        error:(NSError * _Nullable * _Nullable)error;
+
+/// As above, at the given output rate (the other initialisers use 1080p59.94). Fails with a message that
+/// names the rate and the card when the card does not support it in 8-bit YUV.
+- (nullable instancetype)initWithDeviceIndex:(NSInteger)index
+                                       depth:(NSInteger)depth
+                                   frameMode:(DLFrameMode)frameMode
+                                        rate:(DLOutputRate)rate
+                                       error:(NSError * _Nullable * _Nullable)error;
+
+@property (nonatomic, readonly) DLOutputRate rate;
 
 @property (nonatomic, readonly) DLFrameMode frameMode;
 

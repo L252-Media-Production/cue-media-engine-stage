@@ -1,4 +1,4 @@
-// Objective-C++ wrapper around the Blackmagic DeckLink API (SDK 16.0): scheduled 1080p59.94 output
+// Objective-C++ wrapper around the Blackmagic DeckLink API (SDK 16.0): scheduled 1080p output (59.94, 29.97, 30)
 // of BGRA CVPixelBuffers on one connector.
 //
 // The SDK headers live in vendor/DeckLinkSDK/include (not committed, see docs/sdk-setup.md). Without
@@ -19,6 +19,8 @@ static NSError *DLMakeError(NSInteger code, NSString *message) {
 @property (nonatomic, readwrite) BOOL canOutput;
 @property (nonatomic, readwrite) BOOL canInput;
 @property (nonatomic, readwrite) BOOL supports1080p5994;
+@property (nonatomic, readwrite) BOOL supports1080p2997;
+@property (nonatomic, readwrite) BOOL supports1080p30;
 @property (nonatomic, copy, readwrite) NSString *ioSupport;
 @property (nonatomic, readwrite) int32_t outputQueryResult;
 @property (nonatomic, readwrite) NSInteger subDeviceIndex;
@@ -395,7 +397,24 @@ private:
     std::atomic<ULONG> mRefCount;
 };
 
+static BMDDisplayMode DLModeForRate(DLOutputRate rate) {
+    switch (rate) {
+        case DLOutputRate2997: return bmdModeHD1080p2997;
+        case DLOutputRate30: return bmdModeHD1080p30;
+        case DLOutputRate5994: default: return bmdModeHD1080p5994;
+    }
+}
+
+static NSString *DLRateName(DLOutputRate rate) {
+    switch (rate) {
+        case DLOutputRate2997: return @"1080p29.97";
+        case DLOutputRate30: return @"1080p30";
+        case DLOutputRate5994: default: return @"1080p59.94";
+    }
+}
+
 @interface DeckLinkOutputBridge () {
+    DLOutputRate _rate;
     IDeckLink *_deckLink;
     IDeckLinkOutput_v14_2_1 *_output;
     OutputCallback *_callback;
@@ -496,6 +515,18 @@ private:
                 [parts addObject:[NSString stringWithFormat:@"%s=%@", f.name,
                                   hr == S_OK ? (supported ? @"yes" : @"no") : [NSString stringWithFormat:@"err%08X", (unsigned)hr]]];
                 if (f.format == bmdFormat8BitYUV && hr == S_OK) info.supports1080p5994 = supported;
+                if (f.format == bmdFormat8BitYUV) {
+                    // The other two rates, 8-bit YUV only (the engine sends nothing else).
+                    for (DLOutputRate r : {DLOutputRate2997, DLOutputRate30}) {
+                        BMDDisplayMode a2 = bmdModeUnknown;
+                        bool ok = false;
+                        HRESULT hr2 = output->DoesSupportVideoMode(bmdVideoConnectionUnspecified, DLModeForRate(r),
+                                                                   bmdFormat8BitYUV, bmdNoVideoOutputConversion,
+                                                                   bmdSupportedVideoModeDefault, &a2, &ok);
+                        if (hr2 != S_OK) ok = false;
+                        if (r == DLOutputRate2997) info.supports1080p2997 = ok; else info.supports1080p30 = ok;
+                    }
+                }
             }
             info.ioSupport = [parts componentsJoinedByString:@","];
             output->Release();
@@ -523,8 +554,20 @@ private:
                                        depth:(NSInteger)depth
                                    frameMode:(DLFrameMode)frameMode
                                        error:(NSError **)error {
+    return [self initWithDeviceIndex:index depth:depth frameMode:frameMode rate:DLOutputRate5994 error:error];
+}
+
+- (DLOutputRate)rate { return _rate; }
+
+- (nullable instancetype)initWithDeviceIndex:(NSInteger)index
+                                       depth:(NSInteger)depth
+                                   frameMode:(DLFrameMode)frameMode
+                                        rate:(DLOutputRate)rate
+                                       error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
+
+    _rate = rate;
 
     _depth = MAX((NSInteger)2, depth);
     _frameMode = frameMode;
@@ -582,19 +625,19 @@ private:
 
     BMDDisplayMode actual = bmdModeUnknown;
     bool supported = false;
-    HRESULT hr = _output->DoesSupportVideoMode(bmdVideoConnectionUnspecified, bmdModeHD1080p5994,
+    HRESULT hr = _output->DoesSupportVideoMode(bmdVideoConnectionUnspecified, DLModeForRate(_rate),
                                                bmdFormat8BitYUV, bmdNoVideoOutputConversion,
                                                bmdSupportedVideoModeDefault, &actual, &supported);
     if (hr != S_OK || !supported) {
         if (error) *error = DLMakeError(4, [NSString stringWithFormat:
-            @"%@ does not support 1080p59.94 8-bit YUV output (result 0x%08X, supported=%d). Run --list-decklink to see which pixel formats it accepts.",
-            _deviceName, (unsigned)hr, (int)supported]);
+            @"%@ does not support %@ 8-bit YUV output (result 0x%08X, supported=%d). Run --list-decklink to see which rates and pixel formats it accepts.",
+            _deviceName, DLRateName(_rate), (unsigned)hr, (int)supported]);
         return nil;
     }
 
     IDeckLinkDisplayMode *mode = nullptr;
-    if (_output->GetDisplayMode(bmdModeHD1080p5994, &mode) != S_OK || !mode) {
-        if (error) *error = DLMakeError(5, @"Could not read the 1080p59.94 display mode.");
+    if (_output->GetDisplayMode(DLModeForRate(_rate), &mode) != S_OK || !mode) {
+        if (error) *error = DLMakeError(5, [NSString stringWithFormat:@"Could not read the %@ display mode.", DLRateName(_rate)]);
         return nil;
     }
     mode->GetFrameRate(&_frameDuration, &_timeScale);
@@ -613,7 +656,7 @@ private:
 - (BOOL)startOutputAndReturnError:(NSError **)error {
     if (_started) return YES;
     if (_frameMode == DLFrameModeAlloc && ![self installAllocatorAndReturnError:error]) return NO;
-    HRESULT enableResult = _output->EnableVideoOutput(bmdModeHD1080p5994, bmdVideoOutputFlagDefault);
+    HRESULT enableResult = _output->EnableVideoOutput(DLModeForRate(_rate), bmdVideoOutputFlagDefault);
     [self logOutputEnabled:enableResult];
     if (enableResult != S_OK) {
         if (error) *error = DLMakeError(10, [NSString stringWithFormat:
@@ -641,7 +684,7 @@ private:
     printf("decklink output [index %ld] %s: EnableVideoOutput(%s, flags=default)=0x%08X  status: mode=%s flags=%s  "
            "pcie: width=%s speed=%s (raw driver values)  card: topologicalID=%s groupID=%s persistentID=%s "
            "subDevice=%s of %s%s\n",
-           (long)_deviceIndex, _deviceName.UTF8String, FourCC(bmdModeHD1080p5994).UTF8String, (unsigned)enableResult,
+           (long)_deviceIndex, _deviceName.UTF8String, FourCC(DLModeForRate(_rate)).UTF8String, (unsigned)enableResult,
            q.statusText(bmdDeckLinkStatusCurrentVideoOutputMode, true).UTF8String,
            q.statusText(bmdDeckLinkStatusCurrentVideoOutputFlags, false).UTF8String,
            q.statusText(bmdDeckLinkStatusPCIExpressLinkWidth, false).UTF8String,
@@ -1208,9 +1251,19 @@ static bool gClockTablePrinted = false;
                                        depth:(NSInteger)depth
                                    frameMode:(DLFrameMode)frameMode
                                        error:(NSError **)error {
+    return [self initWithDeviceIndex:index depth:depth frameMode:frameMode rate:DLOutputRate5994 error:error];
+}
+
+- (nullable instancetype)initWithDeviceIndex:(NSInteger)index
+                                       depth:(NSInteger)depth
+                                   frameMode:(DLFrameMode)frameMode
+                                        rate:(DLOutputRate)rate
+                                       error:(NSError **)error {
     if (error) *error = DLMakeError(100, @"Built without the DeckLink SDK. See docs/sdk-setup.md.");
     return nil;
 }
+
+- (DLOutputRate)rate { return DLOutputRate5994; }
 
 - (BOOL)startOutputAndReturnError:(NSError **)error { return NO; }
 - (BOOL)submitFrame:(CVPixelBufferRef)pixelBuffer { return NO; }

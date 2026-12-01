@@ -117,6 +117,79 @@ Open: why the Studio's build leaked render contexts without the debug encoders (
 other Xcode diagnostics on) is not known. Confirm on the Studio with the 10-minute `vmmap`/`heap` check (pass: under
 10 MB growth from 60 s to 300 s, under 1,000 render contexts, under 100 pool pages), then a new long soak.
 
+## Per-card output limit (four outputs on one Duo 2), 2026-11-30
+
+Mac Studio, macOS 27.2.1, Desktop Video 15.1, two Duo 2 cards in Sonnet Echo Express SE-III (Thunderbolt 3),
+1080p59.94 8-bit YUV, same video, `--depth 6 --realtime`. Each Duo 2 connector is its own sub-device with its
+own `IDeckLinkOutput`, its own `ScheduleVideoFrame` stream and its own `StartScheduledPlayback`.
+
+| Outputs | Result |
+|---|---|
+| 2 on two cards | clean |
+| 2 on one card | clean |
+| 3 on one card | clean (1 video underrun in 120 s) |
+| 2 + 2 across two cards | clean |
+| 3 + 3 across two cards (6 outputs) | clean; **8-hour soak** passed (one short hiccup, about 1 late/dropped frame on 2 outputs) |
+| **4 on one card** (either card) | **fails**: every frame reported late, completed=0 early on, dropped 4-11, flushed 0, buffers stay full, render loop slows to about 54.6 fps |
+
+- The limit is 3 outputs per card **in our output path**. It is not total bandwidth (6 outputs pass), not the
+  GPU or CPU (GPU mean 3.7 ms), not a connector (fails the same on either card) and not the stitched canvas (the
+  same canvas split across two cards works). ProPresenter and FreeShow drive 4 independent outputs from one
+  Duo 2 on this kind of hardware, so the card can do it.
+- **PCIe link:** both cards (PCI vendor 0xbdbd, device a140) report Link Width x4, Link Speed 5.0 GT/s at idle,
+  which is Gen2 x4, the Duo 2's maximum. The link is not downtrained. Four outputs need about 1 GB/s
+  (4 x 1920 x 1080 x 2 bytes x 59.94).
+- Not tried yet: a deeper queue (`--depth` above 6) with four outputs.
+
+Hypotheses, most suspected first:
+1. **Frame memory path.** We hand the driver a different CVPixelBuffer-backed frame every time
+   (`PixelBufferFrame`, no copy). The driver may have to map or bounce-copy every frame through the Thunderbolt
+   IOMMU, a per-card cost. Other players usually schedule frames the SDK creates (`CreateVideoFrame`) or use
+   a custom `IDeckLinkMemoryAllocator`, so the driver sees long-lived memory.
+2. **Start and clock.** Each sub-device starts playback on its own at a different moment; starting or running
+   several on one card may disturb the others ("every frame late by a constant offset, nothing flushed").
+3. **Serialized driver calls.** `ScheduleVideoFrame` on sub-devices of one card may block each other, and all
+   are called from one thread.
+
+### Instrumentation and experiment flags
+
+Defaults are unchanged; nothing differs unless a flag is passed.
+
+- Every DeckLink output prints a `driver:` line under its status line (final report and `--report-every`):
+  time inside `ScheduleVideoFrame` and `waitForRoom` (mean, p99, max), the card's queue level at each submit
+  (mean, min), and the **lateness** of displayed frames (`GetFrameCompletionReferenceTimestamp` minus the
+  hardware clock at playback start plus the end of the frame's display slot; includes a constant start
+  offset of up to about one frame, so watch its spread and trend).
+- At start each output logs the `EnableVideoOutput` and `StartScheduledPlayback` results, the hardware clock
+  right after start, the mode / flags / last pixel format the driver reports, the PCIe link width and speed
+  as the driver sees them (`IDeckLinkStatus`, raw values), and its card (topological ID) and sub-device index.
+  Once all outputs play, every hardware clock is read back to back and printed side by side (do sub-devices
+  of one card share a clock?).
+- `--decklink-frames wrap|create|alloc` (hypothesis 1): `wrap` is today's path; `create` copies each frame
+  into a ring of `depth + 2` frames from `CreateVideoFrame`; `alloc` is `create` with our own
+  `IDeckLinkMemoryAllocator` serving `depth + 2` page-aligned, never-freed buffers per output. The driver
+  line adds the copy time, `ringEmpty` and the allocator pool state.
+- `--decklink-start independent|together` (hypothesis 2): `together` pre-rolls every output to `depth`
+  and then calls `StartScheduledPlayback(0, ...)` on all of them back to back on one thread, logging the
+  clock reading at each start.
+
+### Next experiments
+
+Run `scripts/card-matrix.sh` on the Studio (one card, four indexes, about 16 minutes):
+
+    scripts/card-matrix.sh ~/path/to/StageEngine ~/Projects/L252/stage-test-media/<video> 4,5,6,7
+
+Cases (120 s each, 2x2 canvas, `--depth 6 --realtime --warmup 5`): 3 outputs wrap (control); 4 outputs wrap,
+create, alloc (independent start); wrap and alloc with `--decklink-start together`; wrap at `--depth 12`.
+It keeps every log and prints PASS/FAIL with late, dropped, flushed, render-loop fps and p99, and the
+`ScheduleVideoFrame` mean and max. What to read in the logs:
+- `create` or `alloc` passing points at the frame memory path (hypothesis 1); `together` alone passing points
+  at start-up (hypothesis 2).
+- `driver: schedule` max or p99 growing with the fourth output, on all outputs of the card, points at
+  serialized driver calls (hypothesis 3; next step would be one submit thread per output).
+- The side-by-side clock table: equal readings (after the read gap) mean the sub-devices share a clock.
+- The PCIe width and speed the driver reports while four outputs run, against the idle x4 / 5.0 GT/s.
+
 ## Not yet tested
 
 - 30 fps 4K clip, SmartView judder with 25 fps content, and the loop restart seam.

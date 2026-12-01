@@ -139,6 +139,7 @@ public final class CanvasRunner: @unchecked Sendable {
             var line = "[screen \(i + 1): \(sink.name)] \(sink.statusSummary())"
             if i > 0 { line += " followerSkipped=\(skips[i]) followerRepeated=\(repeats[i])" }
             lines.append(line)
+            for extra in sink.diagnosticLines() { lines.append("[screen \(i + 1): \(sink.name)] \(extra)") }
         }
         return lines.joined(separator: separator)
     }

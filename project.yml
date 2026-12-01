@@ -47,6 +47,8 @@ targets:
         optional: true
     dependencies:
       - package: Engine
+      - package: Engine
+        product: OutputDiagnostics
       - sdk: CoreVideo.framework
       - sdk: CoreFoundation.framework
     settings:
@@ -58,6 +60,7 @@ targets:
           - $(SRCROOT)/vendor/NDISDK/include
           - $(SRCROOT)/Apps/StageEngine/NDI
           - $(SRCROOT)/Apps/StageEngine/DeckLink
+          - $(SRCROOT)/Packages/Engine/Sources/OutputDiagnostics/include
         CLANG_ENABLE_OBJC_ARC: YES
         CLANG_CXX_LANGUAGE_STANDARD: c++17
         # Hardened runtime blocks loading Blackmagic's driver framework (different signer).

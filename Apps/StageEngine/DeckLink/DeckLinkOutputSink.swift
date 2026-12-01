@@ -17,8 +17,12 @@ final class DeckLinkOutputSink: PacedOutputSink {
     /// - Parameters:
     ///   - deviceIndex: position in the driver's device list (see `--list-decklink`).
     ///   - depth: frames queued on the card before playback starts and kept ahead of it.
-    init(deviceIndex: Int, depth: Int) throws {
-        bridge = try DeckLinkOutputBridge(deviceIndex: deviceIndex, depth: depth)
+    ///   - frameMode: how frames reach the card (`--decklink-frames`, see `DLFrameMode`); `.wrap` is the default.
+    ///   - startGroup: `--decklink-start together` (all outputs in the group start back to back); nil starts
+    ///     this output on its own once its queue is full, as before.
+    init(deviceIndex: Int, depth: Int, frameMode: DLFrameMode = .wrap, startGroup: DLStartGroup? = nil) throws {
+        bridge = try DeckLinkOutputBridge(deviceIndex: deviceIndex, depth: depth, frameMode: frameMode)
+        if let startGroup { bridge.join(startGroup) }
         targetDepth = depth
         name = "\(bridge.deviceName) (index \(deviceIndex), depth \(depth))"
         frameRate = bridge.frameRate
@@ -49,5 +53,9 @@ final class DeckLinkOutputSink: PacedOutputSink {
         let low = c.minBuffered == UInt32.max ? "n/a" : "\(c.minBuffered)"
         return "card: scheduled=\(c.scheduled) completed=\(c.completed) late=\(c.displayedLate) "
             + "dropped=\(c.dropped) flushed=\(c.flushed) buffered=\(c.buffered) lowestBuffered=\(low)/\(targetDepth)"
+    }
+
+    func diagnosticLines() -> [String] {
+        [bridge.driverSummary()]
     }
 }

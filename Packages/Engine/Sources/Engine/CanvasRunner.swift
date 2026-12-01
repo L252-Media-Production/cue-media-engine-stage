@@ -223,7 +223,7 @@ public final class CanvasRunner: @unchecked Sendable {
                         continue
                     }
                     let buffered = sink.bufferedFrames
-                    if buffered >= sink.targetDepth + 1 {
+                    if buffered >= supervisor.queueCeiling(forOutput: i) {
                         lock.lock(); followerSkips[i] += 1; lock.unlock()   // follower is ahead: drop
                     } else {
                         sink.submit(frames[i])

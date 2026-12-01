@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// Gives a thread the macOS "time constraint" (real-time) scheduling class, so a tick that was due every
-/// 16.7 ms is woken on time instead of waiting behind ordinary work. Opt-in (`--realtime`) so its effect
+/// frame (16.7 ms at 59.94, 33.4 ms at 29.97 or 30) is woken on time instead of waiting behind ordinary work. Opt-in (`--realtime`) so its effect
 /// on the render-loop late-frame count can be compared directly.
 public enum RealtimeThread {
     public nonisolated(unsafe) static var enabled = false
@@ -10,6 +10,7 @@ public enum RealtimeThread {
 
     /// Call once at the start of the thread to promote. Does nothing unless `enabled`.
     public static func promoteCurrentThread(periodMs: Double = 16.667, computationMs: Double = 4, constraintMs: Double = 10) {
+        // Callers pass periodMs = the frame time of the run's output rate.
         guard enabled else { return }
         if activity == nil {
             // Keep the process out of App Nap and timer coalescing while it runs.

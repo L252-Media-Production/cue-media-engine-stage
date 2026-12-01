@@ -89,8 +89,10 @@ public final class SpikeRunner: @unchecked Sendable {
         self.followers = followers
         self.followerSkips = Array(repeating: 0, count: followers.count)
         self.followerRepeats = Array(repeating: 0, count: followers.count)
-        self.targetFPS = targetFPS
-        self.renderLoopTiming = FrameTimingLogger(targetFPS: targetFPS)
+        // A paced output sets the loop's rate (59.94, 29.97 or 30); `targetFPS` only applies to the software timer.
+        let loopFPS = (output as? PacedOutputSink)?.frameRate ?? targetFPS
+        self.targetFPS = loopFPS
+        self.renderLoopTiming = FrameTimingLogger(targetFPS: loopFPS)
         if let paced = output as? PacedOutputSink {
             let all = [paced] + followers
             supervisor = OutputSupervisor(sinks: all, labels: all.map { $0.name }, options: overload)
@@ -119,7 +121,7 @@ public final class SpikeRunner: @unchecked Sendable {
         if let paced = output as? PacedOutputSink {
             let frameDuration = 1.0 / paced.frameRate
             let thread = Thread { [self] in
-                RealtimeThread.promoteCurrentThread()
+                RealtimeThread.promoteCurrentThread(periodMs: frameDuration * 1000.0)
                 var n = 0
                 while !stopRequested() {
                     let step = autoreleasepool { pacedLoopIteration(frameNumber: &n, frameDuration: frameDuration) }

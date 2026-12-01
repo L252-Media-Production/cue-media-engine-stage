@@ -350,3 +350,109 @@ DLBufferPoolStats dl_buffers_stats(const DLBufferPool *p) {
     s.badReleases = LOAD(&p->badReleases);
     return s;
 }
+
+// MARK: - Bare output test helpers
+
+size_t dl_pattern_row_bytes(uint32_t format, int width) {
+    if (width < 2) return 0;
+    if (format == DL_PIXEL_FORMAT_2VUY) return (size_t)width * 2;
+    if (format == DL_PIXEL_FORMAT_V210) return (size_t)((width + 47) / 48) * 128;
+    return 0;
+}
+
+static uint32_t component(const uint16_t *values, int index, int count) {
+    return index < count ? (uint32_t)(values[index] & 0x3FF) : 0;
+}
+
+bool dl_v210_pack_row(const uint16_t *y, const uint16_t *cb, const uint16_t *cr, int width,
+                      void *row, size_t rowBytes) {
+    if (!y || !cb || !cr || !row || width < 1) return false;
+    size_t needed = dl_pattern_row_bytes(DL_PIXEL_FORMAT_V210, width < 2 ? 2 : width);
+    if (rowBytes < needed) return false;
+    memset(row, 0, rowBytes);
+    uint8_t *out = (uint8_t *)row;
+    int pairs = (width + 1) / 2;
+    for (int g = 0; g * 6 < width; g++) {
+        int p = g * 6;      // first pixel of the group
+        int c = g * 3;      // first chroma pair of the group
+        uint32_t w[4];
+        w[0] = component(cb, c, pairs) | component(y, p, width) << 10 | component(cr, c, pairs) << 20;
+        w[1] = component(y, p + 1, width) | component(cb, c + 1, pairs) << 10 | component(y, p + 2, width) << 20;
+        w[2] = component(cr, c + 1, pairs) | component(y, p + 3, width) << 10 | component(cb, c + 2, pairs) << 20;
+        w[3] = component(y, p + 4, width) | component(cr, c + 2, pairs) << 10 | component(y, p + 5, width) << 20;
+        for (int i = 0; i < 4; i++) {
+            uint8_t *b = out + (size_t)g * 16 + (size_t)i * 4;   // little-endian, whatever the host
+            b[0] = (uint8_t)w[i];
+            b[1] = (uint8_t)(w[i] >> 8);
+            b[2] = (uint8_t)(w[i] >> 16);
+            b[3] = (uint8_t)(w[i] >> 24);
+        }
+    }
+    return true;
+}
+
+bool dl_pattern_fill(uint32_t format, void *buffer, size_t rowBytes, int width, int height,
+                     int barIndex, int barCount, int markers) {
+    size_t needed = dl_pattern_row_bytes(format, width);
+    if (!buffer || needed == 0 || rowBytes < needed || height < 1 || barCount < 1) return false;
+    const uint16_t black = 64, white = 940, neutral = 512;   // 10-bit video levels
+    int pairs = (width + 1) / 2;
+    uint16_t *y = malloc(sizeof(uint16_t) * (size_t)width);
+    uint16_t *cb = malloc(sizeof(uint16_t) * (size_t)pairs);
+    uint16_t *cr = malloc(sizeof(uint16_t) * (size_t)pairs);
+    uint8_t *plain = malloc(rowBytes);
+    uint8_t *marked = malloc(rowBytes);
+    bool ok = y && cb && cr && plain && marked;
+    if (ok) {
+        int barWidth = width / barCount > 0 ? width / barCount : 1;
+        int bar = ((barIndex % barCount) + barCount) % barCount;
+        for (int i = 0; i < pairs; i++) cb[i] = cr[i] = neutral;
+        // Two row kinds: with and without the marker squares (40 px wide, 40 px apart, from x = 40).
+        for (int kind = 0; kind < 2 && ok; kind++) {
+            for (int x = 0; x < width; x++) {
+                bool on = x >= bar * barWidth && x < (bar + 1) * barWidth;
+                if (kind == 1 && x >= 40) {
+                    int k = (x - 40) / 80;
+                    if (k < markers && (x - 40) % 80 < 40) on = true;
+                }
+                y[x] = on ? white : black;
+            }
+            uint8_t *row = kind == 0 ? plain : marked;
+            if (format == DL_PIXEL_FORMAT_V210) {
+                ok = dl_v210_pack_row(y, cb, cr, width, row, rowBytes);
+            } else {
+                memset(row, 0, rowBytes);
+                for (int i = 0; i < pairs; i++) {
+                    row[i * 4 + 0] = (uint8_t)(cb[i] >> 2);
+                    row[i * 4 + 1] = (uint8_t)(y[i * 2] >> 2);
+                    row[i * 4 + 2] = (uint8_t)(cr[i] >> 2);
+                    row[i * 4 + 3] = (uint8_t)((i * 2 + 1 < width ? y[i * 2 + 1] : black) >> 2);
+                }
+            }
+        }
+        for (int r = 0; ok && r < height; r++) {
+            bool markerRow = markers > 0 && r >= 40 && r < 80;
+            memcpy((uint8_t *)buffer + (size_t)r * rowBytes, markerRow ? marked : plain, rowBytes);
+        }
+    }
+    free(y); free(cb); free(cr); free(plain); free(marked);
+    return ok;
+}
+
+int dl_ring_slot(int64_t frame, int ringSize) {
+    if (ringSize < 1) return 0;
+    int64_t slot = frame % ringSize;
+    return (int)(slot < 0 ? slot + ringSize : slot);
+}
+
+int64_t dl_expected_completion_ns(int64_t startHardwareNs, int64_t sequence, int64_t frameDuration,
+                                  int64_t timeScale) {
+    if (timeScale <= 0) return startHardwareNs;
+    __int128 end = (__int128)(sequence + 1) * frameDuration * 1000000000 / timeScale;
+    return startHardwareNs + (int64_t)end;
+}
+
+double dl_rate_fps(DLStatSummary t) {
+    if (t.count < 2 || t.max <= t.min) return 0;
+    return (double)(t.count - 1) * 1e9 / (double)(t.max - t.min);
+}

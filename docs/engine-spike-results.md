@@ -190,6 +190,43 @@ It keeps every log and prints PASS/FAIL with late, dropped, flushed, render-loop
 - The side-by-side clock table: equal readings (after the read gap) mean the sub-devices share a clock.
 - The PCIe width and speed the driver reports while four outputs run, against the idle x4 / 5.0 GT/s.
 
+### Card matrix results, and the bare output test
+
+`scripts/card-matrix.sh` on the Studio (macOS 27.2.1, Desktop Video 15.1, Duo 2 at PCIe Gen2 x4 per
+`system_profiler`), full StageEngine pipeline, 1080p59.94 8-bit 2vuy, 120 s per case:
+
+| Case | Result | Late frames (of about 28,800) | Loop fps |
+|---|---|---|---|
+| 3 outputs, wrap, independent start | PASS | 0 | 59.94 |
+| 4 outputs, wrap, independent | FAIL | 26,441 | 55.07 |
+| 4 outputs, create (SDK-created frames + copy) | FAIL | 26,450 | 55.10 |
+| 4 outputs, alloc (custom allocator, never-freed buffers) | FAIL | 26,623 | 55.45 |
+| 4 outputs, wrap, start together | FAIL | 27,253 | 56.76 |
+| 4 outputs, alloc, start together | FAIL | 28,089 | 58.53 |
+| 4 outputs, wrap, `--depth 12` | FAIL | 28,037 | 58.40 |
+
+In every four-output case 92-98% of frames on all four outputs report late, few or none are dropped, none
+flushed, and the time inside `ScheduleVideoFrame` stays small (mean 0.5-0.7 ms, max 6-13 ms).
+
+**Ruled out:** the frame memory path (driver-created and custom-allocated frames fail the same way), start
+timing (starting all outputs together fails), queue depth (depth 12 fails), and blocking inside the driver
+call. Still open: **our pacing model** (one render thread; output 1's `waitForRoom` sets the pace and the
+others submit alongside it) versus **the card/driver itself** at this format and rate.
+
+`StageEngine --bare-outputs` separates the two. It has no compositor, video or render loop: each output plays
+24 pre-made `CreateVideoFrame` frames (a stepping bar) and is driven either the Blackmagic SDK sample way
+(`--bare-drive callbacks`: each output schedules its next frame from its own completion callback) or our
+engine's way (`--bare-drive leader`: one thread paced by output 1 feeds all of them). Run
+`scripts/bare-matrix.sh <StageEngine> 4,5,6,7` (seven 90 s cases, about 12 minutes). How to read it:
+
+- **4 outputs pass in `callbacks` but fail in `leader`:** our pacing model is the cause. The fix is to move
+  the engine to per-output, callback-driven scheduling.
+- **4 outputs fail in both:** it is the card, driver or bus at this format.
+- **v210 passes where 2vuy fails:** the card handles 10-bit natively and 8-bit costs it (a conversion path).
+- **29.97 or 30 passes with 4 outputs:** it is a throughput ceiling at 59.94.
+- The 3-output `callbacks` case is the control and should pass. A SKIP means the card does not support that
+  mode or format (`DoesSupportVideoMode`).
+
 ## Not yet tested
 
 - 30 fps 4K clip, SmartView judder with 25 fps content, and the loop restart seam.

@@ -19,6 +19,9 @@ import Metal
 //                       --ndi-send NAME            send an NDI stream called NAME
 //                       --fake-outputs N           N software outputs paced like SDI cards (no hardware;
 //                                                  use in place of --decklink, here or with --canvas)
+//                       --fake-slow-factor F       with --fake-slow-outputs: those fakes show a frame every
+//                                                  F frame times (1.2 = 20% slower than real time; default 1.0)
+//                       --fake-slow-outputs I,J    which fakes are slow, 0-based (0 = the first output)
 //   With no output the frames are discarded (a pure render-loop test).
 //   --realtime                                     real-time scheduling for the render thread (fewer late ticks)
 //
@@ -77,6 +80,40 @@ func fakeOutputCount() -> Int? {
         exit(1)
     }
     return n
+}
+
+/// `--fake-outputs N` with `--fake-slow-factor F --fake-slow-outputs I,J`: N fakes, the listed ones
+/// (0-based) slowed down by F. Exits with a message on bad values.
+func makeFakeOutputs(count: Int, depth: Int) -> [FakePacedOutputSink] {
+    var factor = 1.0
+    if arguments.contains("--fake-slow-factor") {
+        guard let f = value(after: "--fake-slow-factor").flatMap(Double.init), f >= 0.5, f <= 4 else {
+            print("--fake-slow-factor needs a number from 0.5 to 4, for example 1.2")
+            exit(1)
+        }
+        factor = f
+    }
+    var slow = Set<Int>()
+    if arguments.contains("--fake-slow-outputs") {
+        let text = value(after: "--fake-slow-outputs") ?? ""
+        let list = text.split(separator: ",").compactMap { Int($0) }
+        guard !list.isEmpty, list.count == text.split(separator: ",").count, list.allSatisfy({ (0..<count).contains($0) }) else {
+            print("--fake-slow-outputs needs output numbers from 0 to \(count - 1), for example 0 or 0,2")
+            exit(1)
+        }
+        slow = Set(list)
+    }
+    return (0..<count).map { i in
+        FakePacedOutputSink(index: i + 1, depth: depth, slowFactor: slow.contains(i) ? factor : 1.0)
+    }
+}
+
+/// The slow-fake flags only apply to --fake-outputs.
+func rejectFakeSlowFlagsWithoutFakes() {
+    for flag in ["--fake-slow-factor", "--fake-slow-outputs"] where arguments.contains(flag) {
+        print("\(flag) applies to --fake-outputs only.")
+        exit(1)
+    }
 }
 
 /// `--overload-handling on|off` (default on). See `OverloadOptions`.
@@ -283,8 +320,9 @@ if let canvasText = value(after: "--canvas") {
         var sinks: [PacedOutputSink] = []
         if fakeCount != nil {
             rejectDeckLinkFlagsWithFakes()
-            for index in indexes { sinks.append(FakePacedOutputSink(index: index + 1, depth: depth)) }
+            sinks = makeFakeOutputs(count: indexes.count, depth: depth)
         } else {
+            rejectFakeSlowFlagsWithoutFakes()
             let frameMode = decklinkFrameMode()
             let startGroup = decklinkStartGroup()
             print("decklink experiment: frames=\(frameModeName(frameMode)) start=\(startGroup == nil ? "independent" : "together")")
@@ -371,8 +409,9 @@ if hasInput {
             }
             rejectDeckLinkFlagsWithFakes()
             let depth = value(after: "--depth").flatMap(Int.init) ?? 4
-            for i in 1...fakeCount { hardware.append(FakePacedOutputSink(index: i, depth: depth)) }
+            hardware = makeFakeOutputs(count: fakeCount, depth: depth)
         } else if let indexText = value(after: "--decklink") {
+            rejectFakeSlowFlagsWithoutFakes()
             let indexes = indexText.split(separator: ",").compactMap { Int($0) }
             guard !indexes.isEmpty, indexes.count == indexText.split(separator: ",").count else {
                 print("--decklink needs device numbers, for example 4 or 4,6 (see --list-decklink)")

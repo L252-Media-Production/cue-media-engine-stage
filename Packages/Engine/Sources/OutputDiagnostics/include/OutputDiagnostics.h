@@ -123,6 +123,44 @@ bool dl_buffers_release(DLBufferPool *p, void *buffer);
 bool dl_buffers_owns(const DLBufferPool *p, const void *buffer);
 DLBufferPoolStats dl_buffers_stats(const DLBufferPool *p);
 
+// MARK: - Bare output test (StageEngine --bare-outputs): test pattern and pacing helpers
+
+/// Pixel formats, as the DeckLink four-character codes (no SDK dependency here).
+#define DL_PIXEL_FORMAT_2VUY 0x32767579u   /* '2vuy': 8-bit 4:2:2, Cb Y0 Cr Y1 bytes */
+#define DL_PIXEL_FORMAT_V210 0x76323130u   /* 'v210': 10-bit 4:2:2, 6 pixels in 4 little-endian words */
+
+/// Bytes per row: width x 2 for 2vuy; for v210, groups of 48 pixels in 128 bytes (rows padded to 128).
+/// 0 for an unknown format or width < 2.
+size_t dl_pattern_row_bytes(uint32_t format, int width);
+
+/// Pack one row of 10-bit 4:2:2 into v210. `y` has `width` values, `cb` and `cr` one per pixel pair
+/// ((width + 1) / 2 values). Each group of 6 pixels becomes four 32-bit little-endian words:
+///   w0 = Cb0 | Y0 << 10 | Cr0 << 20     w1 = Y1 | Cb1 << 10 | Y2 << 20
+///   w2 = Cr1 | Y3 << 10 | Cb2 << 20     w3 = Y4 | Cr2 << 10 | Y5 << 20
+/// (Cb1/Cr1 belong to pixels 2-3, Cb2/Cr2 to pixels 4-5). Components past `width`, and the row's padding
+/// up to `rowBytes`, are written as 0. Values are masked to 10 bits. Returns false if `rowBytes` is too small.
+bool dl_v210_pack_row(const uint16_t *y, const uint16_t *cb, const uint16_t *cr, int width,
+                      void *row, size_t rowBytes);
+
+/// Fill a frame with the bare test pattern: black (Y 64, chroma 512 in 10-bit; 16/128 in 8-bit), a
+/// white vertical bar at position `barIndex` of `barCount` equal steps across the width, and `markers`
+/// white 40x40 squares in a row at the top left (the output number, to tell connectors apart on a
+/// monitor). Returns false on bad arguments or an unknown format.
+bool dl_pattern_fill(uint32_t format, void *buffer, size_t rowBytes, int width, int height,
+                     int barIndex, int barCount, int markers);
+
+/// Ring frame for frame number `frame` (frames are reused cyclically).
+int dl_ring_slot(int64_t frame, int ringSize);
+
+/// Expected completion of the `sequence`-th frame (0-based, in schedule order) on the hardware clock in
+/// ns: the clock at playback start plus the end of that frame's display slot.
+int64_t dl_expected_completion_ns(int64_t startHardwareNs, int64_t sequence, int64_t frameDuration,
+                                  int64_t timeScale);
+
+/// Frames per second from a DLStat of completion host times in ns: (count - 1) / (max - min).
+/// 0 with fewer than two samples.
+double dl_rate_fps(DLStatSummary completionTimes);
+
 #ifdef __cplusplus
 }
 #endif

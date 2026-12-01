@@ -44,6 +44,7 @@ The common ones:
 --canvas 6000x1920 --screens "x,y,w,h;..."   canvas cut into screens, one per --decklink index
 --sdi-in 0 --sdi-buffer 2                    use an SDI input as the video source
 --ndi-list, --ndi-in NAME, --ndi-send NAME   NDI discovery, receive and send
+--frame-rate 5994|2997|30                    output rate of every output (1080p59.94 default, 29.97, 30); canvas and spike paths
 --realtime                                   real-time scheduling for the render thread
 --overload-handling on|off                   recover outputs that fall behind (default on)
 ```

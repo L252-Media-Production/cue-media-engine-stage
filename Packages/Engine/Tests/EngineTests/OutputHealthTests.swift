@@ -41,6 +41,24 @@ final class OutputHealthMonitorTests: XCTestCase {
         XCTAssertEqual(m.lateFraction ?? -1, 0, accuracy: 1e-9)
     }
 
+    func testHealthyOutputAt2997And30StaysHealthy() {
+        // 29.97 fps: about 3 frames per 0.1 s tick; 30 fps: exactly 3. Window of 2 s = 60 frames.
+        for lateness in [nil, 0.4] as [Double?] {
+            var m = OutputHealthMonitor()
+            var s = Script()
+            let states = run(&m, &s, ticks: 200, completed: 3, lateness: { _ in lateness })
+            XCTAssertTrue(states.allSatisfy { $0 == .healthy }, "lateness \(String(describing: lateness))")
+            XCTAssertEqual(m.lateFraction ?? -1, 0, accuracy: 1e-9)
+        }
+    }
+
+    func testEveryFrameLateAt2997IsOverloaded() {
+        var m = OutputHealthMonitor()
+        var s = Script()
+        let states = run(&m, &s, ticks: 40, completed: 0, late: 3)
+        XCTAssertEqual(states.last, .overloaded)
+    }
+
     func testOccasionalLateFramesAreDegradedNotOverloaded() {
         var m = OutputHealthMonitor()
         var s = Script()

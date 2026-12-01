@@ -4,11 +4,12 @@ import XCTest
 /// The pacer on a simulated clock with card-like fake outputs (see PacerSim.swift).
 final class PacerTests: XCTestCase {
     private func makeLoop(outputs: Int = 6, depth: Int = 6, skew: [Double] = [], groupStart: Bool = true,
-                          startDelay: Double = 0.0, options: OverloadOptions = OverloadOptions()) -> (SimWorld, SimLoop) {
+                          startDelay: Double = 0.0, options: OverloadOptions = OverloadOptions(),
+                          rate: OutputFrameRate = .default) -> (SimWorld, SimLoop) {
         let world = SimWorld()
         let sinks = (0..<outputs).map { i in
             SimSink(index: i, world: world, depth: depth, skewPPM: i < skew.count ? skew[i] : 0,
-                    phase: 0.15 + 0.13 * Double(i))
+                    phase: 0.15 + 0.13 * Double(i), rate: rate)
         }
         return (world, SimLoop(world: world, sinks: sinks, options: options, groupStart: groupStart, startDelay: startDelay))
     }
@@ -100,6 +101,35 @@ final class PacerTests: XCTestCase {
         let frames = loop.run(seconds: 20)
         XCTAssertEqual(Double(frames), 20 * 59.94, accuracy: 20 * 59.94 * 0.01)
         XCTAssertGreaterThan(loop.supervisor.pacerCounts.softwareFrames, frames / 2)
+    }
+
+    // MARK: Other output rates
+
+    /// Eight outputs paced by cards at 29.97 and at 30: the loop holds the card rate (60 s, within 0.5%),
+    /// the pacer never leaves the cards and no event is logged. At 59.94 the same check is the existing result.
+    func testHealthyCardsHoldTheLoopAtEveryOutputRate() {
+        for rate in OutputFrameRate.allCases {
+            let (_, loop) = makeLoop(outputs: 8, rate: rate)
+            let r = measure(loop, seconds: 60)
+            XCTAssertEqual(Double(r.frames), 60 * rate.framesPerSecond, accuracy: 60 * rate.framesPerSecond * 0.005, "\(rate)")
+            XCTAssertEqual(r.software, 0, "\(rate)")
+            XCTAssertLessThan(r.timeouts, r.frames / 1000 + 1, "\(rate)")
+            XCTAssertTrue(loop.events.isEmpty, "\(rate): \(loop.events)")
+        }
+    }
+
+    /// With nobody fit to pace, the software clock runs at the output's frame time, not at 16.683 ms.
+    func testSoftwareClockFollowsTheOutputRate() {
+        for rate in [OutputFrameRate.fps2997, .fps30] {
+            let (world, loop) = makeLoop(outputs: 3, rate: rate)
+            loop.run(seconds: 5)
+            loop.resetStatistics()
+            let t = world.now + 0.5
+            loop.sinks.forEach { $0.stuckAt = t }
+            loop.run(seconds: 3)
+            let frames = loop.run(seconds: 20)
+            XCTAssertEqual(Double(frames), 20 * rate.framesPerSecond, accuracy: 20 * rate.framesPerSecond * 0.01, "\(rate)")
+        }
     }
 
     // MARK: Software clock against skewed cards

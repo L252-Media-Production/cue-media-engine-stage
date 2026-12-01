@@ -53,7 +53,7 @@ final class SimStartGroup {
 /// and `waitForRoom` is released by completions, like `DeckLinkOutputBridge`.
 final class SimSink: PacedOutputSink {
     let name: String
-    let frameRate = 60000.0 / 1001.0
+    let frameRate: Double
     let targetDepth: Int
     var preferredFormat: OutputPixelFormat { .yuv8 }
     let world: SimWorld
@@ -75,12 +75,14 @@ final class SimSink: PacedOutputSink {
     private(set) var highest = 0
 
     /// - Parameter skewPPM: the card's clock runs this many ppm fast (positive) or slow (negative).
-    init(index: Int, world: SimWorld, depth: Int = 3, skewPPM: Double = 0, phase: Double = 0.5) {
+    init(index: Int, world: SimWorld, depth: Int = 3, skewPPM: Double = 0, phase: Double = 0.5,
+         rate: OutputFrameRate = .default) {
+        frameRate = rate.framesPerSecond
         name = "sim \(index)"
         self.world = world
         targetDepth = depth
         self.phase = phase
-        period = (1001.0 / 60000.0) / (1.0 + skewPPM * 1e-6)
+        period = rate.frameSeconds / (1.0 + skewPPM * 1e-6)
     }
 
     var bufferedFrames: Int { queue }

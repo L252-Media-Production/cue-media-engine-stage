@@ -4,6 +4,7 @@
 #
 #   healthy-clean            expect healthy   off PASS, on PASS
 #   studio-healthy-flagged   expect healthy   off FAIL, on FAIL  (the 2026-12-01 Studio false positive)
+#   studio-pacer-software    expect healthy   off PASS, on FAIL  (2026-12-01: healthy rig, pacer on the software clock)
 #   fake-overload-recovered  expect overload  off NOT JUDGED, on PASS
 #   fake-overload-recovered  expect healthy   off FAIL, on FAIL  (an overload is not a healthy rig)
 
@@ -31,6 +32,7 @@ check() {
 
 check healthy  healthy-clean           PASS         PASS
 check healthy  studio-healthy-flagged  FAIL         FAIL
+check healthy  studio-pacer-software   PASS         FAIL
 check overload fake-overload-recovered "NOT JUDGED" PASS
 check healthy  fake-overload-recovered FAIL         FAIL
 

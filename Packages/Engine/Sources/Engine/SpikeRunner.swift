@@ -304,7 +304,7 @@ public final class SpikeRunner: @unchecked Sendable {
                 } else if let paced = output as? PacedOutputSink {
                     // The first output is overloaded or stalled: it follows like the others (not counted).
                     let buffered = paced.bufferedFrames
-                    if buffered < paced.targetDepth + 1 {
+                    if buffered < (supervisor?.queueCeiling(forOutput: 0) ?? paced.targetDepth + 1) {
                         paced.submit(frame)
                         if buffered <= 1 && paced.targetDepth > 2 { paced.submit(frame) }
                     }
@@ -315,7 +315,7 @@ public final class SpikeRunner: @unchecked Sendable {
                         continue
                     }
                     let buffered = follower.bufferedFrames
-                    if buffered >= follower.targetDepth + 1 {
+                    if buffered >= (supervisor?.queueCeiling(forOutput: i + 1) ?? follower.targetDepth + 1) {
                         lock.lock(); followerSkips[i] += 1; lock.unlock() // follower is ahead: drop
                     } else {
                         follower.submit(frame)

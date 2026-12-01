@@ -31,8 +31,12 @@
 #
 #   expect healthy, off run: FAIL if any output is marked overloaded, any output has late or dropped
 #                            frames, or the loop is not at rate.
-#   expect healthy, on run:  FAIL as for off, and also on any recovery or if the pacer ever left the cards.
-#                            A healthy rig must show recovered=0 here before the overload case is trusted.
+#   expect healthy, on run:  FAIL as for off, and also on any recovery, if the pacer ever left the cards,
+#                            if softwarePacedFrames or pacerTimeouts is more than 1% of the frames, or if
+#                            any pacer hand-over / passed-over event appears. The summary prints frames,
+#                            softwarePacedFrames, pacerTimeouts and the hand-over count. A healthy rig must
+#                            show recovered=0 and a loop paced by the cards here before the overload case
+#                            is trusted.
 #   expect overload, off:    not judged (shows the unhandled overload for comparison).
 #   expect overload, on:     PASS when at least one output is marked overloaded, the loop is at rate, and
 #                            every output not overloaded shows late=0 dropped=0.
@@ -59,15 +63,26 @@ judge() {
     flagged=$(grep -cE '^health: .* -> overloaded' "$log")
     recovered_events=$(grep -cE '^overload: .* recovered \(' "$log")
     software=$(grep -cE '^pacer: .*-> the software clock' "$log")
+    # Pacing on a healthy rig: frames rendered, and the hand-over events (a pacer change, or an output
+    # passed over for finishing no frame).
+    local frames handovers
+    frames=$(grep '^render loop:' "$log" | tail -1 | sed -n 's/^render loop: frames=\([0-9]*\).*/\1/p')
+    handovers=$(grep -cE '^pacer: .*(->|passed over)' "$log")
     [ "$expect" = overload ] && [ "$mode" = off ] && { echo "NOT JUDGED (expect overload: the off run is for comparison)"; return; }
     echo "$health" | awk -v mean="${mean:-0}" -v mode="$mode" -v expect="$expect" \
-        -v flagged="$flagged" -v recev="$recovered_events" -v software="$software" '
+        -v flagged="$flagged" -v recev="$recovered_events" -v software="$software" \
+        -v frames="${frames:-0}" -v handovers="$handovers" '
         function val(field,   v) { v = field; sub(/^[^=]*=/, "", v); return v + 0 }
         {
             n = split($0, parts, " \\| ")
-            outs = 0; over = 0; dirty = 0; rec = 0
+            outs = 0; over = 0; dirty = 0; rec = 0; timeouts = -1; swframes = -1
             for (i = 1; i <= n; i++) {
                 p = parts[i]
+                m = split(p, f, " ")
+                for (j = 1; j <= m; j++) {
+                    if (f[j] ~ /^pacerTimeouts=/) timeouts = val(f[j])
+                    if (f[j] ~ /^softwarePacedFrames=/) swframes = val(f[j])
+                }
                 if (p !~ /\[[0-9]+\]/) continue
                 outs++
                 isOver = (p ~ / overloaded /)
@@ -82,6 +97,8 @@ judge() {
         END {
             loop_ok = (mean >= 16.60 && mean <= 16.77)
             why = ""
+            pacing = ""
+            if (mode == "on" && timeouts >= 0) pacing = sprintf(", frames=%d softwarePacedFrames=%d pacerTimeouts=%d hand-overs=%d", frames, swframes, timeouts, handovers)
             if (outs == 0) why = why " no final health line;"
             if (!loop_ok) why = why sprintf(" render loop mean %s ms not at rate;", mean)
             if (expect == "healthy") {
@@ -89,16 +106,25 @@ judge() {
                 if (dirty > 0) why = why sprintf(" %d late/dropped count(s) above 0;", dirty)
                 if (mode == "on" && (rec > 0 || recev > 0)) why = why sprintf(" recoveries (%d recovery event(s), %d non-zero recovered/recoveries field(s));", recev, rec)
                 if (mode == "on" && software > 0) why = why sprintf(" pacer left the cards %d time(s) (software clock);", software)
+                if (mode == "on") {
+                    if (frames <= 0) why = why " no frame count on the render loop line;"
+                    if (timeouts < 0 || swframes < 0) why = why " no pacerTimeouts/softwarePacedFrames on the health line;"
+                    else {
+                        if (swframes * 100 > frames) why = why sprintf(" %d of %d frames were paced by the software clock, not the cards (limit 1%%);", swframes, frames)
+                        if (timeouts * 100 > frames) why = why sprintf(" %d pacer timeouts in %d frames (limit 1%%);", timeouts, frames)
+                    }
+                    if (handovers > 0) why = why sprintf(" %d pacer hand-over event(s) on a healthy rig;", handovers)
+                }
             } else {
                 if (over == 0 && flagged == 0) why = why " no output was marked overloaded;"
                 if (dirty > 0) why = why sprintf(" %d late/dropped count(s) above 0 on outputs not overloaded;", dirty)
             }
             if (why == "") {
-                if (expect == "healthy") print "PASS (expect healthy: none overloaded, late=0 dropped=0" (mode == "on" ? ", recovered=0, pacer stayed on the cards" : "") ", loop mean " mean " ms)"
+                if (expect == "healthy") print "PASS (expect healthy: none overloaded, late=0 dropped=0" (mode == "on" ? ", recovered=0, pacer stayed on the cards" : "") ", loop mean " mean " ms" pacing ")"
                 else print "PASS (expect overload: " (over > 0 ? over : flagged) " output(s) overloaded, others clean, loop mean " mean " ms)"
             } else {
                 sub(/;$/, "", why)
-                print "FAIL (expect " expect ":" why ")"
+                print "FAIL (expect " expect ":" why pacing ")"
             }
         }'
 }

@@ -19,6 +19,13 @@ public struct OverloadOptions: Sendable {
     /// A pacing output that misses that deadline twice in a row without finishing a single frame in
     /// between (it is not consuming at all) is passed over for this long (s).
     public var stalledPacerRetry = 1.0
+    /// An output that has never started playback (the start group is still waiting for the others) is
+    /// not expected to give room yet: its missed deadlines are not counted for this long (s) after the
+    /// first wait.
+    public var startupGrace = 3.0
+    /// Trim the software clock from the queue level (see `OutputSupervisor.servoLocked`). Only switched
+    /// off by tests that show what the servo is for.
+    public var softwareServo = true
 
     public init() {}
 }
@@ -54,6 +61,8 @@ public final class OutputSupervisor: @unchecked Sendable {
     private let labels: [String]
     private let frameDuration: Double
     private let log: (String) -> Void
+    /// Seconds on a monotonic clock. Tests pass a simulated one.
+    private let clock: () -> Double
     /// Legacy pacing: options off, or the first output is not monitored.
     private let legacy: Bool
 
@@ -71,17 +80,30 @@ public final class OutputSupervisor: @unchecked Sendable {
     private var lastCheck = -Double.infinity
     private var pacerTimeouts = 0
     private var softwareFrames = 0
+    private var firstWait: Double?
+    // Software clock servo (see `servoLocked`).
+    private var trimPPM = 0.0
+    private var trimIntegral = 0.0
+    private var servoReference: Int?
+    private var servoRendered = 0
+    private var servoMoving = false
+    private var servoBaseFinished: UInt64 = 0
+    private var servoLastTime = 0.0
+    private var servoProgressTime = 0.0
+    private var servoLastCompleted: UInt64 = 0
 
     /// - Parameters:
     ///   - labels: one short name per output for log lines (for example "screen 2: DL 103 (index 2)").
     ///   - log: where recovery and pacing events go (stdout by default).
     public init(sinks: [PacedOutputSink], labels: [String], options: OverloadOptions = OverloadOptions(),
-                log: @escaping (String) -> Void = { print($0) }) {
+                log: @escaping (String) -> Void = { print($0) },
+                clock: @escaping () -> Double = OutputSupervisor.now) {
         precondition(!sinks.isEmpty && sinks.count == labels.count)
         self.sinks = sinks
         self.labels = labels
         self.options = options
         self.log = log
+        self.clock = clock
         frameDuration = 1.0 / sinks[0].frameRate
         monitors = Array(repeating: OutputHealthMonitor(thresholds: options.thresholds), count: sinks.count)
         limiters = Array(repeating: RecoveryLimiter(minimumInterval: options.minimumRecoveryInterval,
@@ -96,6 +118,20 @@ public final class OutputSupervisor: @unchecked Sendable {
         pacer = 0
     }
 
+    /// The software clock's period: one frame, trimmed by the servo.
+    private var softwarePeriod: Double { frameDuration * (1.0 + trimPPM * 1e-6) }
+
+    /// The most frames the render loop may leave queued on output `i`. A follower may run one frame
+    /// ahead of its depth so it never runs dry. The output that currently sets the pace never may: it
+    /// asks for room with "fewer than depth queued", and at depth + 1 it would need two completions,
+    /// which does not fit in one frame plus the margin; every wait would time out, the frame would be
+    /// rendered on the software clock, and the follower top-up would refill the queue again.
+    public func queueCeiling(forOutput i: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return !legacy && pacer == i ? sinks[i].targetDepth : sinks[i].targetDepth + 1
+    }
+
     public static func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 }
 
     // MARK: Render thread
@@ -105,16 +141,18 @@ public final class OutputSupervisor: @unchecked Sendable {
         if legacy {
             return sinks[0].waitForRoom(timeoutMs: 100) ? .render(pacer: 0) : .retry
         }
-        let now = Self.now()
+        let now = clock()
         lock.lock()
+        if firstWait == nil { firstWait = now }
         let (chosen, change) = choosePacerLocked(now: now)
         let previous = lastRender
+        let period = softwarePeriod
         lock.unlock()
         if let change { log(change) }
 
         guard let p = chosen else {
             // Nobody fit to pace: run from the monotonic clock.
-            let due = (previous ?? now - frameDuration) + frameDuration
+            let due = (previous ?? now - period) + period
             if now < due { return .sleep(due - now) }
             return .render(pacer: nil)
         }
@@ -128,8 +166,13 @@ public final class OutputSupervisor: @unchecked Sendable {
             lock.unlock()
             return .render(pacer: p)
         }
-        let progress = sinks[p].healthSample().map { $0.completed + $0.late + $0.dropped }
+        let sample = sinks[p].healthSample()
+        let progress = sample.map { $0.completed + $0.late + $0.dropped }
         lock.lock()
+        if let sample, sample.playbackStarts == 0, now - (firstWait ?? now) < options.startupGrace {
+            lock.unlock()                      // not playing yet: no room is expected, nothing is missed
+            return .render(pacer: nil)
+        }
         pacerTimeouts += 1
         // A miss counts towards "stalled" only if the output finished nothing since its previous miss.
         if let progress, let before = progressAtMiss[p], progress == before {
@@ -154,22 +197,88 @@ public final class OutputSupervisor: @unchecked Sendable {
 
     /// Call after a frame was rendered and handed to the outputs. `pacer` is what `waitForPacer` returned.
     public func noteRendered(pacer: Int?) {
-        let now = Self.now()
+        let now = clock()
         lock.lock()
         if pacer != nil || lastRender == nil {
             lastRender = now                                   // locked to the pacing output's clock
-        } else if let last = lastRender {
-            // Software-paced frame: keep the average at the frame rate, but never more than a frame behind.
-            lastRender = max(last + frameDuration, now - frameDuration)
-            softwareFrames += 1
+            servoReference = nil                               // a card sets the pace: no servo episode
+            lock.unlock()
+            return
         }
+        // Software-paced frame: keep the average at the frame rate, but never more than a frame behind.
+        let period = softwarePeriod
+        lastRender = max((lastRender ?? now) + period, now - period)
+        softwareFrames += 1
+        let reference = options.softwareServo
+            ? sinks.indices.first { monitored[$0] && monitors[$0].health != .overloaded } : nil
         lock.unlock()
+        // Do not free-run against the cards: trim the period from the reference output's progress.
+        guard let reference, let sample = sinks[reference].healthSample() else { return }
+        lock.lock()
+        servoLocked(reference: reference, now: now, finished: sample.completed + sample.late + sample.dropped)
+        lock.unlock()
+    }
+
+    /// Software clock servo. While frames are paced by the software clock instead of a card, the clock
+    /// is compared with the first healthy output's own clock: the error is the frames rendered minus the
+    /// frames that output finished since the software episode began (or since the output last stood
+    /// still). It integrates the rate difference: it grows by one frame every 1 / (frame rate * |skew|)
+    /// seconds (every 167 s at 100 ppm) and, unlike the queue level, it does not hide behind the
+    /// output's queue ceiling. Positive means the loop runs fast, so the period is lengthened:
+    /// `trim = kp * error + ki * integral(error)`, at most `maxTrimPPM`. It settles at the card's skew
+    /// and keeps the loop within about a frame of the card's clock. An output that finished nothing for
+    /// a second carries no information: the comparison starts again when it moves. Called with `lock` held.
+    private func servoLocked(reference: Int, now: Double, finished: UInt64) {
+        if servoReference != reference || finished < servoLastCompleted {   // or the counters were reset
+            // New episode (or a new reference output): wait for the output to finish a frame.
+            servoReference = reference
+            servoMoving = false
+            servoLastCompleted = finished
+            servoProgressTime = now
+            return
+        }
+        if finished != servoLastCompleted {
+            if !servoMoving {
+                // The output (re)started finishing frames (it was pre-rolling or stood still): the
+                // comparison starts here, so the frames queued before do not count as an error.
+                servoMoving = true
+                servoRendered = 0
+                servoBaseFinished = finished
+                trimIntegral = 0
+                servoLastTime = now
+            }
+            servoLastCompleted = finished
+            servoProgressTime = now
+        }
+        guard servoMoving else { return }
+        if now - servoProgressTime > Self.servoStandstill {
+            servoMoving = false                  // not consuming: nothing to follow until it moves again
+            return
+        }
+        servoRendered += 1
+        let frames = Double(servoRendered) - Double(finished &- servoBaseFinished)
+        let dt = now - servoLastTime
+        servoLastTime = now
+        trimIntegral = min(max(trimIntegral + frames * dt * Self.servoKi, -Self.maxTrimPPM), Self.maxTrimPPM)
+        trimPPM = min(max(frames * Self.servoKp + trimIntegral, -Self.maxTrimPPM), Self.maxTrimPPM)
+    }
+
+    static let servoKp = 100.0         // ppm per frame of error
+    static let servoKi = 0.5           // ppm per frame of error per second
+    static let maxTrimPPM = 300.0
+    static let servoStandstill = 1.0   // s without a finished frame
+
+    /// The software clock's current trim in ppm (positive: slower than the nominal frame rate).
+    public var softwareTrimPPM: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return trimPPM
     }
 
     /// Sample every output, update its health and recover overloaded ones. Cheap when called more
     /// often than `checkInterval` (it returns at once).
     public func check() {
-        let now = Self.now()
+        let now = clock()
         lock.lock()
         if now - lastCheck < options.checkInterval { lock.unlock(); return }
         lastCheck = now
@@ -249,10 +358,18 @@ public final class OutputSupervisor: @unchecked Sendable {
         defer { lock.unlock() }
         pacerTimeouts = 0
         softwareFrames = 0
+        servoReference = nil
         for i in limiters.indices {
             limiters[i].resetCount()
             monitors[i].restartWindow()
         }
+    }
+
+    /// Waits that timed out, and frames rendered on the software clock, since the last reset.
+    public var pacerCounts: (timeouts: Int, softwareFrames: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (pacerTimeouts, softwareFrames)
     }
 
     public func statuses() -> [OutputHealthStatus] {
@@ -295,7 +412,7 @@ public final class OutputSupervisor: @unchecked Sendable {
         if legacy {
             line += options.enabled ? " (first output not monitored: legacy pacing)" : " (overload handling off)"
         } else {
-            line += " | pacerTimeouts=\(pacerTimeouts) softwarePacedFrames=\(softwareFrames)"
+            line += " | pacerTimeouts=\(pacerTimeouts) softwarePacedFrames=\(softwareFrames) softwareClockTrim=\(String(format: "%+.1f", trimPPM))ppm"
         }
         return line
     }

@@ -227,6 +227,85 @@ engine's way (`--bare-drive leader`: one thread paced by output 1 feeds all of t
 - The 3-output `callbacks` case is the control and should pass. A SKIP means the card does not support that
   mode or format (`DoesSupportVideoMode`).
 
+## Overload handling, 2026-11-30
+
+**Problem.** When a card cannot keep up, the engine did not drop frames. On the Studio (four outputs on one
+Duo 2, 1080p59.94, 120 s) every frame on that card reported "displayed late" from the start (completed=0, late
+about equal to scheduled), the lateness grew without bound (about 9.7 s after 120 s), the card's queue stayed
+full, and the render loop slowed to about 49.5 fps. The loop is paced by the first output's `waitForRoom`, so
+every other output on every other card fell behind with it. An operator would see video seconds behind the
+music and the other screens, with no warning.
+
+**Behaviour now** (`--overload-handling on`, the default; `off` restores the old pacing and never recovers):
+
+- **Health per output.** `OutputHealthMonitor` (Engine package) samples each paced output every 100 ms on the
+  render thread and classifies it over a rolling 2 s window from the card's own counters (late, dropped,
+  completed) and the lateness of the newest displayed frame:
+
+  | State | Meaning | Enter | Leave |
+  |---|---|---|---|
+  | `healthy` | keeping up | - | - |
+  | `degraded` | some frames late or dropped, still keeping up | late+dropped >= 5% of frames finished in the window | below 2.5% |
+  | `overloaded` | cannot keep up | late+dropped >= 50%, or lateness > 100 ms and still growing | a full 2 s window below 2.5% with lateness <= 100 ms (then `healthy`) |
+
+  A fraction needs at least 10 finished frames in the window. A large but steady lateness (a constant offset)
+  is not overload. An output that finishes no frames at all stays `overloaded`.
+- **Recovery.** An `overloaded` output is brought back to real time: the queue is flushed and playback starts
+  again from a fresh pre-roll, exactly as at the first start. On DeckLink: `StopScheduledPlayback(0, ...)`,
+  frames the driver flushes are counted as `recovered` (not `flushed`), submits are refused (also `recovered`)
+  until `ScheduledPlaybackHasStopped` arrives (at most 500 ms), then the next `depth` frames are scheduled
+  from stream time 0 and `StartScheduledPlayback` runs again, with a new start clock for the lateness figure.
+  One log line per recovery (`overload: [output] recovered (n): lateness ..., flushed N queued frames`).
+- **Rate limit.** At most one recovery per output per 5 s. After 3 recoveries within a minute, recovery pauses
+  (`recovery-paused`, logged once) and the output stays `overloaded` until it is healthy for a full window.
+- **Pacing.** The loop is paced by the first output that is not `overloaded` (only outputs that report health
+  can pace; NDI cannot). Each wait for room is bounded to one frame time + 8 ms after the previous render; on a
+  miss the frame is rendered anyway and the pacing output takes it under the follower rules. An output that
+  misses twice in a row without finishing a frame in between is passed over for 1 s. With no output fit to
+  pace, the loop runs from the monotonic clock at 59.94. A slow or stuck output therefore holds the others
+  back by at most one frame + 8 ms, once, and an overloaded one not at all.
+- **Reports.** The final report and every `--report-every` block print one `health:` line, one entry per
+  output (`[n] state late= dropped= recovered= recoveries= lateness=`, plus `recovery-paused` and `pacer`),
+  then `pacerTimeouts` and `softwarePacedFrames`. Existing status lines are unchanged. `OutputHealthStatus`
+  (Codable, Sendable, Engine package) is the per-output struct the UI will read
+  (`CanvasRunner.healthStatuses()`).
+
+**Fake overload test (MacBook, no hardware).** `--fake-outputs 4 --fake-slow-factor 1.2 --fake-slow-outputs 0`
+makes the first (pacing) fake show a frame every 1.2 frame times; it reproduces the Studio signature
+(completed=0, late for every frame, lateness growing, queue full). Canvas 7680x1080, `--depth 6 --realtime
+--warmup 5`, 30 s, release build (`scripts/overload-check.sh <StageEngine>` runs both):
+
+| | Handling off (before) | Handling on (after) |
+|---|---|---|
+| Render loop mean | 20.020 ms (49.95 fps) | 16.683 ms (59.94 fps) |
+| Outputs 2-4 | late=0 but `followerRepeated=300` each (one frame in six shown twice) | late=0 dropped=0, 0 repeats, 0 skips |
+| Slow output 1 | late=1501 of 1501, lateness 5.83 s at the end and growing | `overloaded` within the first 0.3 s; recovered 3 times 5 s apart (the first during warm-up; 13 frames flushed after warm-up), then `recovery-paused`; lateness 4.10 s at the end |
+| Pacer | output 1 throughout | output 2 from the first overload check (during warm-up); 4 pacer timeouts in 30 s |
+
+Lateness bound: while recoveries run, the slow output's lateness stays under about 0.85 s (5 s between
+recoveries x 0.167 s gained per second at factor 1.2; measured 0.83-0.84 s at each recovery). Once recovery
+pauses, that output's lateness grows again without bound (4.1 s after 30 s); the other outputs are not affected.
+The pause after 3 recoveries in a minute is the policy asked for (an output that cannot keep up should not
+spend its life restarting); it is a parameter (`OverloadOptions.maximumRecoveriesPerMinute`).
+
+A healthy 30 s four-fake run (run alone, same settings, no slow output) gives the same counters with handling
+off and on: every output late=0 dropped=0, 0 follower repeats or skips, render loop mean 16.684 ms in both.
+With handling on there were 3 pacer timeouts (3 frames paced by the software clock, fed to output 1 under the
+follower rules): the fake's GCD clock occasionally ticks more than 8 ms late. Watch `pacerTimeouts` on the
+Studio; a healthy card run should show few or none.
+
+Memory: a 10-minute run, `--canvas 6000x1920 --fake-outputs 6` (2x3 screens), `--depth 6 --realtime`, handling
+on, under `/usr/bin/time -l`: footprint 310.9 MB at 60 s, then 281.0-283.0 MB at every report from 120 s to
+600 s (281.0 MB at the end); peak footprint 328 MB. Flat: the render loops still run each pass in its own
+`autoreleasepool`. All six outputs late=0 dropped=0, render loop mean 16.682 ms over 35,971 frames, 60 pacer
+timeouts (58 software-paced frames; output 1 was passed over 3 times for 1 s, each time with no counter moving).
+
+**Not verified without hardware:** that `StopScheduledPlayback(0)` flushes every queued frame with
+`bmdOutputFrameFlushed` and then calls `ScheduledPlaybackHasStopped`; that scheduled playback restarts on the
+same output without `DisableVideoOutput`/`EnableVideoOutput`; how long the stop takes on the render thread;
+and whether a Duo 2 sub-device that is overloaded (rather than a slow fake) recovers at all or overloads again at
+once. The 500 ms guard and the rate limit keep each of those from hanging or looping the engine.
+
 ## Not yet tested
 
 - 30 fps 4K clip, SmartView judder with 25 fps content, and the loop restart seam.

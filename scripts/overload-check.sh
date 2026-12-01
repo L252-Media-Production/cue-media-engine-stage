@@ -1,40 +1,118 @@
 #!/bin/bash
-# overload-check.sh: run one canvas case with overload handling off, then on, and summarise both.
+# overload-check.sh: run one canvas case with overload handling off, then on, and judge both.
 #
 # Usage:
 #   scripts/overload-check.sh STAGEENGINE_BINARY                 fake outputs (no hardware)
-#   scripts/overload-check.sh STAGEENGINE_BINARY INDEXES         real DeckLink outputs, e.g. 4,5,6,7,0,1
+#   scripts/overload-check.sh STAGEENGINE_BINARY INDEXES         real DeckLink outputs, e.g. 0,1,2,3,6,7
+#   scripts/overload-check.sh --judge OFF_LOG ON_LOG             judge two existing logs, run nothing
 #
-# Without INDEXES: 4 fake outputs, the first one slowed down (--fake-slow-factor 1.2
-# --fake-slow-outputs 0), which reproduces the Studio overload signature on a laptop.
-# With INDEXES: those DeckLink outputs, side by side on a (1920 x N) x 1080 canvas, in the order given
-# (the first one paces the loop when it is healthy).
+# Without INDEXES: OVERLOAD_FAKES fake outputs (default 4); with OVERLOAD_SLOW_FACTOR != 1 (default 1.2) the
+# fakes in OVERLOAD_SLOW_OUTPUTS (default 0) are slowed down, which reproduces the Studio overload signature
+# on a laptop. With INDEXES: those DeckLink outputs, side by side on a (1920 x N) x 1080 canvas, in the order
+# given (the first one paces the loop when it is healthy).
 #
 # Environment:
+#   OVERLOAD_EXPECT       healthy | overload: what the case should show (default: overload for fake runs with
+#                         a slow output, healthy otherwise, including every real-DeckLink run and --judge)
 #   OVERLOAD_SECONDS      seconds per run (default 30)
 #   OVERLOAD_WARMUP       warm-up seconds (default 5)
-#   OVERLOAD_SLOW_FACTOR  fake runs: slow factor of the slow output (default 1.2)
-#   OVERLOAD_SLOW_OUTPUTS fake runs: which fakes are slow, 0-based (default 0)
+#   OVERLOAD_SLOW_FACTOR  fake runs: slow factor of the slow output (default 1.2; 1 = no slow output)
+#   OVERLOAD_SLOW_OUTPUTS fake runs: which fakes are slow, 0-based (default 0; empty = no slow output)
 #   OVERLOAD_FAKES        fake runs: number of fake outputs (default 4)
 #   OVERLOAD_VIDEO        optional video covering the canvas
 #   OVERLOAD_OUT          parent folder for the timestamped log folder (default: current folder)
 #
 # Every run: --depth 6 --realtime --report-every 10. The summary prints, per run, the render loop line,
-# every output's status line and the final health line, then a verdict for the "on" run:
-#   PASS when the render loop mean is within 0.5% of 16.683 ms and every output that is not overloaded
-#   shows late=0 dropped=0. The overloaded output's lateness and recovered frames are listed.
+# every output's status line, the final health line and the overload/pacer/health events, then a verdict
+# for each run. "Marked overloaded" means the final health line shows `overloaded` or any `health: ... ->
+# overloaded` event appears (warm-up included); "recovery" means any `overload: ... recovered` event or a
+# non-zero recovered=/recoveries= on the final health line; "left the cards" means any
+# `pacer: ... -> the software clock` event. Loop at rate = render loop mean within 0.5% of 16.683 ms.
+#
+#   expect healthy, off run: FAIL if any output is marked overloaded, any output has late or dropped
+#                            frames, or the loop is not at rate.
+#   expect healthy, on run:  FAIL as for off, and also on any recovery or if the pacer ever left the cards.
+#                            A healthy rig must show recovered=0 here before the overload case is trusted.
+#   expect overload, off:    not judged (shows the unhandled overload for comparison).
+#   expect overload, on:     PASS when at least one output is marked overloaded, the loop is at rate, and
+#                            every output not overloaded shows late=0 dropped=0.
 
 set -u
 
 SECS="${OVERLOAD_SECONDS:-30}"
 WARMUP="${OVERLOAD_WARMUP:-5}"
 SLOW_FACTOR="${OVERLOAD_SLOW_FACTOR:-1.2}"
-SLOW_OUTPUTS="${OVERLOAD_SLOW_OUTPUTS:-0}"
+SLOW_OUTPUTS="${OVERLOAD_SLOW_OUTPUTS-0}"
 FAKES="${OVERLOAD_FAKES:-4}"
 
 die() { echo "overload-check: $*" >&2; exit 1; }
 
-[ $# -ge 1 ] || die "usage: $0 STAGEENGINE_BINARY [DECKLINK_INDEXES]"
+# judge MODE EXPECT LOG: print "PASS ..." / "FAIL ..." / "NOT JUDGED ..." for one run's log.
+judge() {
+    local mode="$1" expect="$2" log="$3"
+    [ -r "$log" ] || { echo "FAIL (cannot read $log)"; return; }
+    local mean health events
+    mean=$(grep '^render loop:' "$log" | tail -1 | sed -n 's/.* mean=\([0-9.]*\)ms.*/\1/p')
+    health=$(grep '^health     :' "$log" | tail -1)
+    # Counts of events over the whole log (warm-up included: counters are reset after warm-up, events are not).
+    local flagged recovered_events software
+    flagged=$(grep -cE '^health: .* -> overloaded' "$log")
+    recovered_events=$(grep -cE '^overload: .* recovered \(' "$log")
+    software=$(grep -cE '^pacer: .*-> the software clock' "$log")
+    [ "$expect" = overload ] && [ "$mode" = off ] && { echo "NOT JUDGED (expect overload: the off run is for comparison)"; return; }
+    echo "$health" | awk -v mean="${mean:-0}" -v mode="$mode" -v expect="$expect" \
+        -v flagged="$flagged" -v recev="$recovered_events" -v software="$software" '
+        function val(field,   v) { v = field; sub(/^[^=]*=/, "", v); return v + 0 }
+        {
+            n = split($0, parts, " \\| ")
+            outs = 0; over = 0; dirty = 0; rec = 0
+            for (i = 1; i <= n; i++) {
+                p = parts[i]
+                if (p !~ /\[[0-9]+\]/) continue
+                outs++
+                isOver = (p ~ / overloaded /)
+                if (isOver) over++
+                m = split(p, f, " ")
+                for (j = 1; j <= m; j++) {
+                    if (f[j] ~ /^(late|dropped)=/ && val(f[j]) > 0 && (expect == "healthy" || !isOver)) dirty++
+                    if (f[j] ~ /^(recovered|recoveries)=/ && val(f[j]) > 0) rec++
+                }
+            }
+        }
+        END {
+            loop_ok = (mean >= 16.60 && mean <= 16.77)
+            why = ""
+            if (outs == 0) why = why " no final health line;"
+            if (!loop_ok) why = why sprintf(" render loop mean %s ms not at rate;", mean)
+            if (expect == "healthy") {
+                if (over > 0 || flagged > 0) why = why sprintf(" %d output(s) overloaded at the end, %d overloaded event(s);", over, flagged)
+                if (dirty > 0) why = why sprintf(" %d late/dropped count(s) above 0;", dirty)
+                if (mode == "on" && (rec > 0 || recev > 0)) why = why sprintf(" recoveries (%d recovery event(s), %d non-zero recovered/recoveries field(s));", recev, rec)
+                if (mode == "on" && software > 0) why = why sprintf(" pacer left the cards %d time(s) (software clock);", software)
+            } else {
+                if (over == 0 && flagged == 0) why = why " no output was marked overloaded;"
+                if (dirty > 0) why = why sprintf(" %d late/dropped count(s) above 0 on outputs not overloaded;", dirty)
+            }
+            if (why == "") {
+                if (expect == "healthy") print "PASS (expect healthy: none overloaded, late=0 dropped=0" (mode == "on" ? ", recovered=0, pacer stayed on the cards" : "") ", loop mean " mean " ms)"
+                else print "PASS (expect overload: " (over > 0 ? over : flagged) " output(s) overloaded, others clean, loop mean " mean " ms)"
+            } else {
+                sub(/;$/, "", why)
+                print "FAIL (expect " expect ":" why ")"
+            }
+        }'
+}
+
+if [ "${1:-}" = "--judge" ]; then
+    [ $# -eq 3 ] || die "usage: $0 --judge OFF_LOG ON_LOG"
+    EXPECT="${OVERLOAD_EXPECT:-healthy}"
+    case "$EXPECT" in healthy|overload) ;; *) die "OVERLOAD_EXPECT must be healthy or overload" ;; esac
+    echo "off: $(judge off "$EXPECT" "$2")"
+    echo "on:  $(judge on "$EXPECT" "$3")"
+    exit 0
+fi
+
+[ $# -ge 1 ] || die "usage: $0 STAGEENGINE_BINARY [DECKLINK_INDEXES] | $0 --judge OFF_LOG ON_LOG"
 BIN="$1"
 INDEX_TEXT="${2:-}"
 [ -x "$BIN" ] || die "$BIN is not an executable StageEngine binary"
@@ -48,11 +126,21 @@ if [ -n "$INDEX_TEXT" ]; then
     done
     OUTPUT_ARGS="--decklink $INDEX_TEXT"
     LABEL="decklink $INDEX_TEXT"
+    DEFAULT_EXPECT=healthy
 else
     COUNT="$FAKES"
-    OUTPUT_ARGS="--fake-outputs $FAKES --fake-slow-factor $SLOW_FACTOR --fake-slow-outputs $SLOW_OUTPUTS"
-    LABEL="$FAKES fake outputs, slow x$SLOW_FACTOR on $SLOW_OUTPUTS"
+    if [ -n "$SLOW_OUTPUTS" ] && [ "$SLOW_FACTOR" != 1 ] && [ "$SLOW_FACTOR" != 1.0 ]; then
+        OUTPUT_ARGS="--fake-outputs $FAKES --fake-slow-factor $SLOW_FACTOR --fake-slow-outputs $SLOW_OUTPUTS"
+        LABEL="$FAKES fake outputs, slow x$SLOW_FACTOR on $SLOW_OUTPUTS"
+        DEFAULT_EXPECT=overload
+    else
+        OUTPUT_ARGS="--fake-outputs $FAKES"
+        LABEL="$FAKES fake outputs, none slow"
+        DEFAULT_EXPECT=healthy
+    fi
 fi
+EXPECT="${OVERLOAD_EXPECT:-$DEFAULT_EXPECT}"
+case "$EXPECT" in healthy|overload) ;; *) die "OVERLOAD_EXPECT must be healthy or overload" ;; esac
 [ "$COUNT" -ge 1 ] && [ "$COUNT" -le 8 ] || die "need 1 to 8 outputs, got $COUNT"
 CANVAS="$((1920 * COUNT))x1080"
 
@@ -65,7 +153,7 @@ OUT="${OVERLOAD_OUT:-$PWD}/overload-check-$STAMP"
 mkdir -p "$OUT" || die "cannot create $OUT"
 SUMMARY="$OUT/summary.txt"
 
-echo "overload-check: $LABEL, canvas $CANVAS, $SECS s per run, logs in $OUT" | tee "$SUMMARY"
+echo "overload-check: $LABEL, canvas $CANVAS, $SECS s per run, expect $EXPECT, logs in $OUT" | tee "$SUMMARY"
 
 for MODE in off on; do
     LOG="$OUT/handling-$MODE.log"
@@ -84,26 +172,9 @@ for MODE in off on; do
     # Final report: the status block after "output     :" up to "render loop:", then render loop and health.
     awk '/^output     :/{on=1} /^render loop:/{print; on=0} on{print}' "$LOG" | sed 's/^/  /' | tee -a "$SUMMARY"
     grep '^health     :' "$LOG" | tail -1 | sed 's/^/  /' | tee -a "$SUMMARY"
-    grep -E '^(overload|pacer):' "$LOG" | head -20 | sed 's/^/  event: /' | tee -a "$SUMMARY"
+    grep -E '^(overload|pacer|health):' "$LOG" | head -20 | sed 's/^/  event: /' | tee -a "$SUMMARY"
 
-    if [ "$MODE" = "on" ]; then
-        MEAN=$(grep '^render loop:' "$LOG" | tail -1 | sed -n 's/.* mean=\([0-9.]*\)ms.*/\1/p')
-        HEALTH=$(grep '^health     :' "$LOG" | tail -1)
-        VERDICT=$(echo "$HEALTH" | awk -v mean="${MEAN:-0}" '
-            {
-                n = split($0, parts, " \\| ")
-                bad = 0
-                for (i = 1; i <= n; i++) {
-                    p = parts[i]
-                    if (p !~ /\[[0-9]+\]/) continue
-                    if (p ~ / overloaded /) continue
-                    if (p !~ / late=0 / || p !~ / dropped=0 /) bad = 1
-                }
-                loop_ok = (mean >= 16.60 && mean <= 16.77)
-                if (loop_ok && !bad) print "PASS"; else print "FAIL"
-            }')
-        echo "  verdict: $VERDICT (render loop mean ${MEAN:-n/a} ms; outputs not overloaded must be late=0 dropped=0)" | tee -a "$SUMMARY"
-    fi
+    echo "  verdict ($MODE): $(judge "$MODE" "$EXPECT" "$LOG")" | tee -a "$SUMMARY"
     [ "$MODE" = "off" ] && sleep 3
 done
 

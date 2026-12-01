@@ -1,6 +1,6 @@
 # Engine spike results (SDI output)
 
-Machine: Mac Studio (M1 Max), Desktop Video 15.1 driver, two DeckLink Duo 2 cards in Sonnet Echo III
+Machine: Mac Studio (M1 Max), Desktop Video 15.1 driver, two DeckLink Duo 2 cards in Sonnet Echo Express SE-III
 chassis, monitored on a rack SmartView. Release build, 1080p59.94, 8-bit YUV out (BT.709), card-clocked
 pacing, `StageEngine` at commit `ed3de08` (2026-11-20). "late" and "dropped" are the card's own counters.
 
@@ -150,7 +150,7 @@ own `IDeckLinkOutput`, its own `ScheduleVideoFrame` stream and its own `StartSch
   > **Superseded (2026-11-30).** These runs were made with the CalDigit dock in front of the chassis in the
   > Thunderbolt chain. After reordering the chain, four outputs on one card pass, and the limit seen now
   > depends on which card carries four outputs while the other card runs. "3 outputs per card" and "fails on
-  > either card" no longer describe the rig. See
+  > either card" no longer describe the rig. (2026-12-01: the "while the other card runs" part is also wrong; see the bare test results.) See
   > [Studio output limits and Thunderbolt layout](#studio-output-limits-and-thunderbolt-layout-2026-11-30).
 - **PCIe link:** both cards (PCI vendor 0xbdbd, device a140) report Link Width x4, Link Speed 5.0 GT/s at idle,
   which is Gen2 x4, the Duo 2's maximum. The link is not downtrained. Four outputs need about 1 GB/s
@@ -263,8 +263,12 @@ The DeckLinks were renamed in Desktop Video Setup on 2026-11-30. Engine indexes 
 
 | Index | Old name | New name | Card |
 |---|---|---|---|
-| 0, 1, 2, 3 | Decklink 205, 207, 206, 208 | DL 101, 103, 102, 104 | carries 4 outputs cleanly |
-| 4, 5, 6, 7 | Decklink 101, 103, 102, 104 | DL 201, 203, 202, 204 | limit 3 outputs when the other card is also running |
+| 0, 1, 2, 3 | Decklink 205, 207, 206, 208 | DL 101, 103, 102, 104 | carries 4 outputs at 1080p59.94 8-bit (ceiling about 1.0-1.05 GB/s) |
+| 4, 5, 6, 7 | Decklink 101, 103, 102, 104 | DL 201, 203, 202, 204 | limit 3 outputs at 1080p59.94 8-bit (about 825 MB/s ceiling) |
+
+> **Superseded (2026-12-01).** The earlier qualifier "limit 3 outputs when the other card is also running" was wrong:
+> the bare test fails at four outputs with the other card idle. See
+> [Bare card output test results](#bare-card-output-test-results-and-per-card-ceilings-2026-12-01).
 
 - **Logs and result sections written before the rename use the old names.** "Decklink 101-104" (or "card 101")
   in older results means the card now called **DL 201-204** (indexes 4-7); old "205-208" is now DL 101-104.
@@ -299,18 +303,16 @@ In this section, "DL 1xx" is the card at indexes 0-3 and "DL 2xx" the card at in
 | 4 on DL 2xx + 3 on DL 1xx | **FAIL** (same signature) |
 | 4 + 4, eight outputs | **FAIL** (same signature) |
 
-**Interpretation.** Every failing run has four outputs on the DL 2xx card while the DL 1xx card is also
-running; every passing run has at most three outputs on DL 2xx. A plain total-bandwidth ceiling does not fit:
-seven outputs pass while six outputs in the 4 + 2 layout (four on DL 2xx) fail, and eight outputs deliver more
-data than seven yet show the same loop rate as the failing six. **The cause is not found.**
+**Interpretation.** Every failing run has four 8-bit outputs on the DL 2xx card; every passing run has at most
+three outputs on DL 2xx. A plain total-bandwidth ceiling across the chassis does not fit (seven outputs pass
+while six outputs in the 4 + 2 layout fail), but a per-card ceiling does.
 
-Hypotheses (not measured):
-1. The slot or lane arrangement inside the chassis.
-2. The PCIe path of the DL 2xx card.
-3. A driver-side limit.
-
-The bare output test (`--bare-outputs`, branch `feature/bare-card-output-test`, `scripts/bare-matrix.sh`) is the
-planned way to separate the engine from the card.
+> **Superseded (2026-12-01).** This paragraph said the failure needed the DL 2xx card "while the DL 1xx card is
+> also running", and listed three hypotheses (chassis slot or lane arrangement, the PCIe path of DL 2xx, a driver
+> limit). The bare test fails DL 2xx at four outputs with the other card idle, and shows a per-card throughput
+> ceiling (about 0.83 GB/s on DL 201-204, 1.0-1.05 GB/s on DL 101-104). **Open question:** why the two cards
+> differ (card, slot or chassis). See
+> [Bare card output test results](#bare-card-output-test-results-and-per-card-ceilings-2026-12-01).
 
 **Failure signature.** Every frame reports "displayed late" from the start (completed=0, late about equal to
 scheduled); lateness grows without bound (about 9.7 s over 120 s); buffers stay full; and the render loop slows
@@ -320,7 +322,11 @@ to about 49.5 fps, because the engine falls behind instead of dropping frames.
 
 - **Supported at 1080p59.94:** six outputs (3 + 3, or 4 + 2 with the four on DL 101-104) and seven outputs
   (four on DL 101-104 plus three on DL 201-204).
-- **Not supported:** four outputs on DL 201-204 while the other card runs.
+- **Not supported:** four 8-bit outputs on DL 201-204 (fails even with the other card idle; superseded wording
+  "while the other card runs", 2026-12-01).
+- **Capacity is per card.** A budget in output units (1 unit = a 1080p59.94 8-bit output, about 250 MB/s) is a
+  better model than an output count: DL 101-104 holds about 4 units, DL 201-204 about 3, and 1080p29.97/30 is half
+  a unit. (Estimates; see the bare test results.)
 - 1080p29.97/30 per screen is not available in the engine yet (it is hard-coded to 59.94). ProPresenter and
   FreeShow are run at 1080p30 and 1080p60 by the operator.
 - **Deployment note:** sub-device clocks are independent, so outputs are not frame-locked to each other unless
@@ -328,13 +334,82 @@ to about 49.5 fps, because the engine falls behind instead of dropping frames.
 
 ### Roadmap items
 
-1. Engine overload handling: drop frames and resync instead of sliding behind (prompt 05).
-2. A non-blocking warning in Output Setup when a card has more outputs than the measured limit (prompt 06).
-3. 29.97/30 output modes per screen.
+1. 29.97/30 output modes (half a unit per output; four outputs on DL 201-204, eight on the rig).
+2. Engine overload handling: drop frames and resync instead of sliding behind (prompt 05).
+3. The Output Setup capacity warning (weighted units per card; a feature branch in the UI repo), when a card has
+   more load than its measured ceiling.
 4. Genlock support or guidance.
 5. Per-chassis bandwidth budget shown in Output Setup.
 6. Mac mini deployment test (one Sonnet chassis, no dock).
 7. Verify the connector-to-name mapping on the Videohub and rename for slot and connector.
+## Bare card output test results and per-card ceilings, 2026-12-01
+
+### The test
+
+`StageEngine --bare-outputs` (no compositor, no render loop; each output schedules its next frame from its own
+completion callback; `--bare-drive leader` mirrors our one-thread leader pacing). Mac Studio, Desktop Video 15.1,
+two Duo 2 cards in one Sonnet Echo Express SE-III, chain Studio -> chassis -> dock, binary built from
+`feature/overload-handling`. `scripts/bare-matrix.sh`, 90 s per case plus 5 s warm-up, one card at a time (the
+other card idle). Frame sizes: 1080p 8-bit 2vuy 4,147,200 bytes; 10-bit v210 5,529,600 bytes.
+
+DL 201-204 (indexes 4, 5, 6, 7):
+
+| Case | Result | Late frames | Slowest output |
+|---|---|---|---|
+| 3 outputs, callbacks, 2vuy, 59.94 | PASS | 0 | 59.939 fps |
+| 4 outputs, callbacks, 2vuy, 59.94 | FAIL | 17911 | 49.748 fps |
+| 4 outputs, callbacks, v210, 59.94 | FAIL | 13433 | 37.311 fps |
+| 4 outputs, leader, 2vuy, 59.94 | FAIL | 17922 | 49.772 fps |
+| 4 outputs, leader, v210, 59.94 | FAIL | 13426 | 37.282 fps |
+| 4 outputs, callbacks, 2vuy, 29.97 | PASS | 0 | 29.970 fps |
+| 4 outputs, callbacks, 2vuy, 30 | PASS | 0 | 30.000 fps |
+
+DL 101-104 (indexes 0, 1, 2, 3):
+
+| Case | Result | Late frames | Slowest output |
+|---|---|---|---|
+| 3 outputs, callbacks, 2vuy, 59.94 | PASS | 0 | 59.939 fps |
+| 4 outputs, callbacks, 2vuy, 59.94 | PASS | 0 | 59.940 fps |
+| 4 outputs, callbacks, v210, 59.94 | FAIL | 17207 | 47.785 fps |
+| 4 outputs, leader, 2vuy, 59.94 | PASS | 0 | 59.939 fps |
+| 4 outputs, leader, v210, 59.94 | FAIL | 16998 | 47.213 fps |
+| 4 outputs, callbacks, 2vuy, 29.97 | PASS | 0 | 29.970 fps |
+| 4 outputs, callbacks, 2vuy, 30 | PASS | 0 | 30.000 fps |
+
+Both cards together, bare, 120 s:
+
+- 8 outputs (all four on each card), callbacks, 2vuy, 29.97: PASS. Every output: late=0 dropped=0 flushed=0,
+  completed equals scheduled, lowestBuffered 6/6, rate 29.970 fps.
+- 3 + 3 outputs (indexes 4, 5, 6 and 0, 1, 2), 59.94, 2vuy: PASS, same counters, 59.94 fps.
+
+### What it shows
+
+1. **Not our pacing.** `callbacks` and `leader` fail the same way, within 0.03 fps, on both cards. The compositor
+   and render loop are not the cause of the four-outputs-per-card limit.
+2. **Per-card throughput ceiling.** Sustained throughput when the card falls behind is the slowest output's rate
+   times the output count times the frame size. DL 201-204: 49.748 x 4 x 4.1472 MB = about 825 MB/s (8-bit) and
+   37.311 x 4 x 5.5296 MB = about 825 MB/s (10-bit): the same figure from two frame sizes. DL 101-104:
+   47.785 x 4 x 5.5296 MB = about 1,057 MB/s (10-bit); its 8-bit load of about 995 MB/s passes. So the ceilings
+   are roughly **0.83 GB/s (DL 201-204)** and **1.0-1.05 GB/s (DL 101-104)**. These are estimates from the
+   slowest output of each run (a mean over all four outputs would be a little higher).
+3. **The two cards differ although both report PCIe Gen2 x4**, and the other card was idle in each test. The
+   cause of the difference (card, slot, or the chassis's slot arrangement) is not known. A slot swap with the
+   chassis powered off would separate card from slot; not done.
+4. **This explains every engine result.** Seven outputs (4 on DL 101-104, 3 on DL 201-204) pass because about
+   995 MB/s and about 750 MB/s are each under their card's ceiling. Any layout with four 8-bit outputs on
+   DL 201-204 fails, and 4 + 4 fails for the same reason. Both cards together moved about 1.74 GB/s in the
+   7-output engine run, so the Thunderbolt link is not the limiting part at that load.
+5. **Rate matters.** Four outputs at 29.97 or 30 pass on both cards, and eight outputs at 29.97 pass across both
+   cards with full buffers. The engine is hard-coded to 59.94; a 29.97/30 output mode is the way to get four
+   outputs on DL 201-204 and eight on the rig. (This matches the operator's experience that 1080p30 behaves
+   better than 1080p60 in ProPresenter and FreeShow.)
+6. **10-bit output costs capacity:** about 3 outputs on DL 101-104 and about 2 on DL 201-204 at 59.94. The
+   engine sends 8-bit only today.
+7. **The `lateness` figures in the `driver:` lines of engine runs are absolute offsets against independent
+   sub-device clocks (values like +1e8 ms) and are meaningless as lateness.** In the bare test the `spread`
+   column (max - min) is the useful number. The overload monitor false positive caused by this is described in
+   [Overload handling](#overload-handling-2026-11-30).
+
 ## Overload handling, 2026-11-30
 
 **Problem.** When a card cannot keep up, the engine did not drop frames. On the Studio (four outputs on one
@@ -552,8 +627,9 @@ trusting the overload case (verdict PASS with expect healthy):
 For the healthy run, every output must show `healthy ... recovered=0 recoveries=0` with `relLateness` near 0,
 and no `overload:` or `pacer: ... -> the software clock` line. For the overload case, the outputs on DL 201-204
 should be marked `overloaded` from the late counter (about 100% late), the two DL 101-104 outputs should stay
-clean, and the loop should stay at 16.683 ms. (Four outputs on DL 201-204 fail only while the other card also
-runs, hence the two extra outputs.)
+clean, and the loop should stay at 16.683 ms. (Four outputs on DL 201-204 fail even with the other card idle; the two extra
+outputs are there to exercise the healthy-card check.)
+> Superseded (2026-12-01): the earlier wording said they fail only while the other card also runs.
 
 ## Not yet tested
 
@@ -562,3 +638,9 @@ runs, hence the two extra outputs.)
 - SDI input over 30+ minutes (drift interval), and a real camera or ProPresenter feed instead of a loopback.
 - Phase offset between cards: film both counters in slow motion (the 12-bit frame counter at the bottom left of each screen).
 - Genlock / reference input.
+- The 720p59.94 bare case. `scripts/bare-matrix.sh` runs seven cases, not the eight in the plan
+  (`prompts/03-bare-card-output-test.md`, which lists `--bare-rate 720p5994`). The flag exists only in that
+  prompt, not in the source: `Apps/StageEngine/main.swift` accepts `5994`, `2997`, `30`, and the built binary
+  printed `--bare-rate needs one of: 5994, 2997, 30`. No 720p result exists.
+- A slot swap with the chassis powered off, to tell whether the DL 201-204 / DL 101-104 difference follows the
+  card or the slot.

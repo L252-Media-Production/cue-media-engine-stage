@@ -180,6 +180,8 @@ public final class OutputSupervisor: @unchecked Sendable {
             lock.lock()
             let before = monitors[i].health
             let health = monitors[i].update(sample, at: now)
+            let relative = monitors[i].relativeLatenessMs
+            let growth = monitors[i].latenessGrowthMs
             lastSample[i] = sample
             let recover = !legacy && limiters[i].shouldRecover(health: health, at: now)
             let pausedNow = limiters[i].paused
@@ -188,7 +190,7 @@ public final class OutputSupervisor: @unchecked Sendable {
             if health != before {
                 log("health: [\(labels[i])] \(before.rawValue) -> \(health.rawValue) "
                     + "(late+dropped \(Self.percent(monitorFraction(i))) of the last \(options.thresholds.window) s, "
-                    + "lateness \(Self.ms(sample.latenessMs)))")
+                    + "lateness rel \(Self.ms(relative)), growth \(Self.ms(growth)) over the window)")
             }
             if recover {
                 let queued = sinks[i].recoverFromOverload()
@@ -200,7 +202,7 @@ public final class OutputSupervisor: @unchecked Sendable {
                 let count = limiters[i].count
                 lock.unlock()
                 if let queued {
-                    log("overload: [\(labels[i])] recovered (\(count)): lateness \(Self.ms(sample.latenessMs)), "
+                    log("overload: [\(labels[i])] recovered (\(count)): lateness rel \(Self.ms(relative)), "
                         + "late=\(sample.late) dropped=\(sample.dropped), flushed \(queued) queued frames and restarted playback")
                 }
             } else if pausedNow, !legacy {
@@ -261,12 +263,15 @@ public final class OutputSupervisor: @unchecked Sendable {
             let s = lastSample[i] ?? OutputHealthSample()
             return OutputHealthStatus(name: sinks[i].name, health: monitors[i].health, late: s.late,
                                       dropped: s.dropped, recovered: sinks[i].recoveredFrames,
-                                      recoveries: limiters[i].count, latenessMs: s.latenessMs,
+                                      recoveries: limiters[i].count, latenessMs: monitors[i].relativeLateness(of: s),
                                       recoveryPaused: limiters[i].paused, isPacer: !legacy && pacer == i)
         }
     }
 
-    /// One line, one entry per output: `[1] healthy late=0 dropped=0 recovered=0 recoveries=0 lateness=+0.4ms pacer | ...`.
+    /// One line, one entry per output: `[1] healthy late=0 dropped=0 recovered=0 recoveries=0 relLateness=+0.4ms pacer | ...`.
+    /// `relLateness` is the newest lateness relative to the output's own baseline (its first reading after
+    /// the latest playback start): near 0 when healthy, growing when the output slides behind. The sink's
+    /// absolute lateness is not printed here (it carries a constant clock offset; see `OutputHealthSample`).
     public func healthLine() -> String {
         // Fresh counters for the line (the check may be up to checkInterval old).
         let fresh = sinks.map { $0.healthSample() }
@@ -280,7 +285,8 @@ public final class OutputSupervisor: @unchecked Sendable {
                 continue
             }
             var entry = "[\(i + 1)] \(monitors[i].health.rawValue) late=\(s.late) dropped=\(s.dropped) "
-                + "recovered=\(recovered[i]) recoveries=\(limiters[i].count) lateness=\(Self.ms(s.latenessMs))"
+                + "recovered=\(recovered[i]) recoveries=\(limiters[i].count) "
+                + "relLateness=\(Self.ms(monitors[i].relativeLateness(of: s)))"
             if limiters[i].paused { entry += " recovery-paused" }
             if !legacy && pacer == i { entry += " pacer" }
             parts.append(entry)

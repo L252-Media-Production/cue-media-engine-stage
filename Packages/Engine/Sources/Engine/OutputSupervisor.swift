@@ -412,7 +412,7 @@ public final class OutputSupervisor: @unchecked Sendable {
         if legacy {
             line += options.enabled ? " (first output not monitored: legacy pacing)" : " (overload handling off)"
         } else {
-            line += " | pacerTimeouts=\(pacerTimeouts) softwarePacedFrames=\(softwareFrames)"
+            line += " | pacerTimeouts=\(pacerTimeouts) softwarePacedFrames=\(softwareFrames) softwareClockTrim=\(String(format: "%+.1f", trimPPM))ppm"
         }
         return line
     }

@@ -4,6 +4,10 @@ Machine: Mac Studio (M1 Max), Desktop Video 15.1 driver, two DeckLink Duo 2 card
 chassis, monitored on a rack SmartView. Release build, 1080p59.94, 8-bit YUV out (BT.709), card-clocked
 pacing, `StageEngine` at commit `ed3de08` (2026-11-20). "late" and "dropped" are the card's own counters.
 
+**DeckLink names changed on 2026-11-30.** Sections written before then use the old Desktop Video names
+("Decklink 101-104" there is the card now called DL 201-204). Engine indexes did not change. See the
+rename table in [Studio output limits and Thunderbolt layout](#studio-output-limits-and-thunderbolt-layout-2026-11-30).
+
 | Test | Result |
 |---|---|
 | 1 output, 1080p H.264 loop, 60 s | late=0 dropped=0 |
@@ -117,6 +121,12 @@ Open: why the Studio's build leaked render contexts without the debug encoders (
 other Xcode diagnostics on) is not known. Confirm on the Studio with the 10-minute `vmmap`/`heap` check (pass: under
 10 MB growth from 60 s to 300 s, under 1,000 render contexts, under 100 pool pages), then a new long soak.
 
+**Update (2026-11-30).** The fix (PR #20, `fix/render-autorelease-leak`) is merged into `scaffold/engine-spike`.
+On the Studio the footprint stayed flat at about 314-317 MB over a 10-minute run. So the leak reproduced on the
+Studio with a plain build, and on the MacBook only with Metal API Validation on (`MTL_DEBUG_LAYER=1`); why the
+two machines differ is still open. A new long soak is running on the cabled six-output layout (see
+[Studio output limits and Thunderbolt layout](#studio-output-limits-and-thunderbolt-layout-2026-11-30)).
+
 ## Per-card output limit (four outputs on one Duo 2), 2026-11-30
 
 Mac Studio, macOS 27.2.1, Desktop Video 15.1, two Duo 2 cards in Sonnet Echo Express SE-III (Thunderbolt 3),
@@ -136,6 +146,12 @@ own `IDeckLinkOutput`, its own `ScheduleVideoFrame` stream and its own `StartSch
   GPU or CPU (GPU mean 3.7 ms), not a connector (fails the same on either card) and not the stitched canvas (the
   same canvas split across two cards works). ProPresenter and FreeShow drive 4 independent outputs from one
   Duo 2 on this kind of hardware, so the card can do it.
+
+  > **Superseded (2026-11-30).** These runs were made with the CalDigit dock in front of the chassis in the
+  > Thunderbolt chain. After reordering the chain, four outputs on one card pass, and the limit seen now
+  > depends on which card carries four outputs while the other card runs. "3 outputs per card" and "fails on
+  > either card" no longer describe the rig. See
+  > [Studio output limits and Thunderbolt layout](#studio-output-limits-and-thunderbolt-layout-2026-11-30).
 - **PCIe link:** both cards (PCI vendor 0xbdbd, device a140) report Link Width x4, Link Speed 5.0 GT/s at idle,
   which is Gen2 x4, the Duo 2's maximum. The link is not downtrained. Four outputs need about 1 GB/s
   (4 x 1920 x 1080 x 2 bytes x 59.94).
@@ -213,6 +229,11 @@ timing (starting all outputs together fails), queue depth (depth 12 fails), and 
 call. Still open: **our pacing model** (one render thread; output 1's `waitForRoom` sets the pace and the
 others submit alongside it) versus **the card/driver itself** at this format and rate.
 
+> **Superseded in part (2026-11-30).** The card matrix ran on indexes 4-7 with the dock in front of the chassis.
+> The Thunderbolt chain order turned out to matter; the bare output test is still the planned way to separate
+> engine from card for the remaining limit. See
+> [Studio output limits and Thunderbolt layout](#studio-output-limits-and-thunderbolt-layout-2026-11-30).
+
 `StageEngine --bare-outputs` separates the two. It has no compositor, video or render loop: each output plays
 24 pre-made `CreateVideoFrame` frames (a stepping bar) and is driven either the Blackmagic SDK sample way
 (`--bare-drive callbacks`: each output schedules its next frame from its own completion callback) or our
@@ -226,6 +247,91 @@ engine's way (`--bare-drive leader`: one thread paced by output 1 feeds all of t
 - **29.97 or 30 passes with 4 outputs:** it is a throughput ceiling at 59.94.
 - The 3-output `callbacks` case is the control and should pass. A SKIP means the card does not support that
   mode or format (`DoesSupportVideoMode`).
+
+## Studio output limits and Thunderbolt layout, 2026-11-30
+
+### Rig and naming
+
+Mac Studio, macOS 27.2.1, Desktop Video 15.1. Two DeckLink Duo 2 cards in one Sonnet Echo Express SE-III
+(Thunderbolt 3). Each Duo 2 connector is its own sub-device with its own clock; the hardware reference clocks
+differ widely and are not locked to each other.
+
+The DeckLinks were renamed in Desktop Video Setup on 2026-11-30. Engine indexes did not change; names did.
+
+| Index | Old name | New name | Card |
+|---|---|---|---|
+| 0, 1, 2, 3 | Decklink 205, 207, 206, 208 | DL 101, 103, 102, 104 | carries 4 outputs cleanly |
+| 4, 5, 6, 7 | Decklink 101, 103, 102, 104 | DL 201, 203, 202, 204 | limit 3 outputs when the other card is also running |
+
+- **Logs and result sections written before the rename use the old names.** "Decklink 101-104" (or "card 101")
+  in older results means the card now called **DL 201-204** (indexes 4-7); old "205-208" is now DL 101-104.
+- Within a card the index order is 101, 103, 102, 104, so the software order does not match the connector
+  numbering. **Open:** the connector-to-name mapping has not been verified with a monitor yet.
+- Cabled today: indexes 0, 1, 2, 3, 6 and 7 go to the Videohub; indexes 4 and 5 are not cabled.
+
+In this section, "DL 1xx" is the card at indexes 0-3 and "DL 2xx" the card at indexes 4-7.
+
+### Thunderbolt topology
+
+- Four outputs on one card failed while the CalDigit TS3 Plus dock sat in front of the chassis
+  (Studio -> dock -> Sonnet chassis). The earlier four-output failures in this file were on that chain.
+- After reordering to Studio -> Sonnet chassis -> CalDigit dock, four outputs at 1080p59.94 on one card passed
+  a 120 s run (render loop mean 16.683 ms, late=0 on all outputs).
+- Both cards share the chassis and so one Thunderbolt 3 connection. The Studio's four Thunderbolt ports are
+  separate buses.
+- **Deployment rule:** the video chassis goes first in the Thunderbolt chain, on its own host port; docks and
+  other devices go after it.
+
+### Output-count results on the new chain
+
+120 s each, 1080p59.94 8-bit, `--depth 6 --realtime`.
+
+| Layout (cards: DL 1xx + DL 2xx) | Result |
+|---|---|
+| 4 outputs on one card | PASS |
+| 3 + 3, six outputs | PASS (8-hour soak passed earlier on the previous chain; a new soak is running on the cabled layout) |
+| 4 on DL 1xx + 3 on DL 2xx, seven outputs | PASS, render loop mean 16.683 ms, late=2 of 7194 |
+| 4 on DL 1xx (indexes 0-3) + 2 on DL 2xx (indexes 6, 7), the cabled layout | PASS, late=0, dropped=0, loop mean 16.683 ms, 3 late loop frames of 7194 |
+| 4 on DL 2xx + 2 on DL 1xx | **FAIL** (DL 2xx outputs all late from the start, loop about 49.5 fps, DL 1xx drops frames) |
+| 4 on DL 2xx + 3 on DL 1xx | **FAIL** (same signature) |
+| 4 + 4, eight outputs | **FAIL** (same signature) |
+
+**Interpretation.** Every failing run has four outputs on the DL 2xx card while the DL 1xx card is also
+running; every passing run has at most three outputs on DL 2xx. A plain total-bandwidth ceiling does not fit:
+seven outputs pass while six outputs in the 4 + 2 layout (four on DL 2xx) fail, and eight outputs deliver more
+data than seven yet show the same loop rate as the failing six. **The cause is not found.**
+
+Hypotheses (not measured):
+1. The slot or lane arrangement inside the chassis.
+2. The PCIe path of the DL 2xx card.
+3. A driver-side limit.
+
+The bare output test (`--bare-outputs`, branch `feature/bare-card-output-test`, `scripts/bare-matrix.sh`) is the
+planned way to separate the engine from the card.
+
+**Failure signature.** Every frame reports "displayed late" from the start (completed=0, late about equal to
+scheduled); lateness grows without bound (about 9.7 s over 120 s); buffers stay full; and the render loop slows
+to about 49.5 fps, because the engine falls behind instead of dropping frames.
+
+### Practical rules for now
+
+- **Supported at 1080p59.94:** six outputs (3 + 3, or 4 + 2 with the four on DL 101-104) and seven outputs
+  (four on DL 101-104 plus three on DL 201-204).
+- **Not supported:** four outputs on DL 201-204 while the other card runs.
+- 1080p29.97/30 per screen is not available in the engine yet (it is hard-coded to 59.94). ProPresenter and
+  FreeShow are run at 1080p30 and 1080p60 by the operator.
+- **Deployment note:** sub-device clocks are independent, so outputs are not frame-locked to each other unless
+  genlocked to a house reference.
+
+### Roadmap items
+
+1. Engine overload handling: drop frames and resync instead of sliding behind (prompt 05).
+2. A non-blocking warning in Output Setup when a card has more outputs than the measured limit (prompt 06).
+3. 29.97/30 output modes per screen.
+4. Genlock support or guidance.
+5. Per-chassis bandwidth budget shown in Output Setup.
+6. Mac mini deployment test (one Sonnet chassis, no dock).
+7. Verify the connector-to-name mapping on the Videohub and rename for slot and connector.
 
 ## Not yet tested
 

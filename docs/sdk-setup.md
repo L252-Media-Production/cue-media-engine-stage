@@ -20,7 +20,9 @@ The `vendor/` folder is git-ignored apart from its README.
 
 ## Thunderbolt chassis
 DeckLink Duo 2 cards are PCIe. On these Macs they sit in a Sonnet Echo III Thunderbolt chassis.
-Connect the chassis directly to the Mac and confirm the cards are listed before testing.
+Connect the chassis directly to the Mac, first in the Thunderbolt chain on its own host port; docks and other
+devices go after it (a dock in front of the chassis broke four-output runs on the Mac Studio, see
+`engine-spike-results.md`). Confirm the cards are listed before testing.
 
 ## Driver versions and API compatibility
 

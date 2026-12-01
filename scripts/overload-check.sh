@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/overload-check.sh STAGEENGINE_BINARY                 fake outputs (no hardware)
-#   scripts/overload-check.sh STAGEENGINE_BINARY INDEXES         real DeckLink outputs, e.g. 0,1,2,3,6,7
+#   scripts/overload-check.sh STAGEENGINE_BINARY INDEXES         real DeckLink outputs, e.g. 0,1,2,3,6,7 (healthy) or 4,5,6,7,0,1 (overload)
 #   scripts/overload-check.sh --judge OFF_LOG ON_LOG             judge two existing logs, run nothing
 #
 # Without INDEXES: OVERLOAD_FAKES fake outputs (default 4); with OVERLOAD_SLOW_FACTOR != 1 (default 1.2) the

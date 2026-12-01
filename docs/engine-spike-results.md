@@ -174,8 +174,11 @@ Defaults are unchanged; nothing differs unless a flag is passed.
 - Every DeckLink output prints a `driver:` line under its status line (final report and `--report-every`):
   time inside `ScheduleVideoFrame` and `waitForRoom` (mean, p99, max), the card's queue level at each submit
   (mean, min), and the **lateness** of displayed frames (`GetFrameCompletionReferenceTimestamp` minus the
-  hardware clock at playback start plus the end of the frame's display slot; includes a constant start
-  offset of up to about one frame, so watch its spread and trend).
+  hardware clock at playback start plus the end of the frame's display slot). Since 2026-12-01 it is printed
+  relative to the first displayed frame after the latest playback start (`lateness rel mean= min= max=`,
+  near 0 on a healthy output), with the absolute mean after it as `abs mean=` for clock diagnostics only:
+  on the Studio the absolute figure is a constant of about 1.25e8 ms per sub-device (see "Overload
+  handling: Studio false positive").
 - At start each output logs the `EnableVideoOutput` and `StartScheduledPlayback` results, the hardware clock
   right after start, the mode / flags / last pixel format the driver reports, the PCIe link width and speed
   as the driver sees them (`IDeckLinkStatus`, raw values), and its card (topological ID) and sub-device index.
@@ -345,16 +348,18 @@ music and the other screens, with no warning.
 
 - **Health per output.** `OutputHealthMonitor` (Engine package) samples each paced output every 100 ms on the
   render thread and classifies it over a rolling 2 s window from the card's own counters (late, dropped,
-  completed) and the lateness of the newest displayed frame:
+  completed), and secondarily from how much the lateness of the newest displayed frame grew over the window
+  (never from its absolute value; see "Studio false positive" below):
 
   | State | Meaning | Enter | Leave |
   |---|---|---|---|
   | `healthy` | keeping up | - | - |
   | `degraded` | some frames late or dropped, still keeping up | late+dropped >= 5% of frames finished in the window | below 2.5% |
-  | `overloaded` | cannot keep up | late+dropped >= 50%, or lateness > 100 ms and still growing | a full 2 s window below 2.5% with lateness <= 100 ms (then `healthy`) |
+  | `overloaded` | cannot keep up | late+dropped >= 50%, or relative lateness grew > 100 ms over the window AND the window has late or dropped frames | a full 2 s window below 2.5% without that growth signal (then `healthy`) |
 
   A fraction needs at least 10 finished frames in the window. A large but steady lateness (a constant offset)
-  is not overload. An output that finishes no frames at all stays `overloaded`.
+  is not overload, and growth alone never is: an output with late=0 and dropped=0 over the window never
+  becomes `overloaded`, so it is never recovered. An output that finishes no frames at all stays `overloaded`.
 - **Recovery.** An `overloaded` output is brought back to real time: the queue is flushed and playback starts
   again from a fresh pre-roll, exactly as at the first start. On DeckLink: `StopScheduledPlayback(0, ...)`,
   frames the driver flushes are counted as `recovered` (not `flushed`), submits are refused (also `recovered`)
@@ -370,7 +375,8 @@ music and the other screens, with no warning.
   pace, the loop runs from the monotonic clock at 59.94. A slow or stuck output therefore holds the others
   back by at most one frame + 8 ms, once, and an overloaded one not at all.
 - **Reports.** The final report and every `--report-every` block print one `health:` line, one entry per
-  output (`[n] state late= dropped= recovered= recoveries= lateness=`, plus `recovery-paused` and `pacer`),
+  output (`[n] state late= dropped= recovered= recoveries= relLateness=`, plus `recovery-paused` and `pacer`;
+  `relLateness` is relative to the output's own baseline, so a healthy output reads near 0),
   then `pacerTimeouts` and `softwarePacedFrames`. Existing status lines are unchanged. `OutputHealthStatus`
   (Codable, Sendable, Engine package) is the per-output struct the UI will read
   (`CanvasRunner.healthStatuses()`).
@@ -410,6 +416,70 @@ timeouts (58 software-paced frames; output 1 was passed over 3 times for 1 s, ea
 same output without `DisableVideoOutput`/`EnableVideoOutput`; how long the stop takes on the render thread;
 and whether a Duo 2 sub-device that is overloaded (rather than a slow fake) recovers at all or overloads again at
 once. The 500 ms guard and the rate limit keep each of those from hanging or looping the engine.
+
+### Studio false positive, 2026-12-01
+
+**Finding.** On the Mac Studio, the healthy cabled layout (`--decklink 0,1,2,3,6,7`, six outputs, 1080p59.94,
+120 s) had every output at late=0 dropped=0 flushed=0 and the render loop at 16.683 ms, yet the monitor
+marked all six outputs `overloaded`, with handling off as well:
+
+    health: [1] overloaded late=0 dropped=0 recovered=0 recoveries=0 lateness=+125121455.0ms | [2] overloaded ... lateness=+125121329.5ms | ...
+
+With handling on, the healthy outputs were "recovered" 10 times in 120 s (each flushing 4-7 queued frames and
+restarting playback, so lowestBuffered fell to 0 or 1 of 6 and followers repeated frames), the pacer fell back to
+the software clock (`no output fit to pace`), and `recovery-paused` showed at the end. A healthy rig was
+restarted on air repeatedly. `overload-check.sh` still printed PASS, because its rule only checked outputs that
+were not overloaded, which says nothing when all six are.
+
+**Cause.** The monitor's lateness input was the card lateness figure: `frameCompleted` in
+`DeckLinkOutputBridge.mm` computes `GetFrameCompletionReferenceTimestamp - (hardware clock at playback start +
+end of the frame's slot)`, `DeckLinkOutputSink.healthSample()` passed it on as `latenessMs`, and
+`OutputHealthMonitor` compared it directly with 100 ms ("lateness > 100 ms and still growing"). The two
+timestamps do not share a reference on these sub-devices: the figure is a large constant per output (about
+1.25e8 ms, about 3.5 hours, in this run; values around 1.07e8 ms with means from -3.5e6 to +1.4e5 ms in the
+8-hour soak), so "over 100 ms" was always true and ordinary jitter made it "still growing". The SDK's own
+completion results (`late`, `dropped`, `flushed`) were right throughout: zero on every output in this run and
+in the 8-hour soak, and about 100% late in the known failure (four outputs on DL 201-204).
+
+**Fix.**
+- `OutputHealthMonitor` classifies from the late + dropped share of the window first (this alone catches the
+  known failure). Lateness is only used relatively: the monitor keeps a baseline per output and per playback
+  start (`OutputHealthSample.playbackStarts`; a restart after a recovery takes a new start clock, so the
+  baseline is taken again) and looks only at how much the lateness grew over the window within that start.
+  That growth (over 100 ms) counts only when the same window has late or dropped frames. Thresholds,
+  hysteresis and recovery limits are unchanged.
+- Reports: the `health:` line prints `relLateness=` and the `driver:` line `lateness rel ...` (relative to the
+  first frame after the latest start); the absolute mean stays on the driver line as `abs mean=`.
+- `overload-check.sh` takes `OVERLOAD_EXPECT=healthy|overload`. Expect healthy (the default for real DeckLink
+  runs): the off run fails on any output marked overloaded; the on run also fails on any recovery or if the
+  pacer ever went to the software clock. Expect overload (the default for fakes with a slow output): the on
+  run needs at least one output overloaded and the loop at rate. `scripts/test-overload-check.sh` checks the
+  verdicts against stand-in logs, including one reconstructed from this Studio report (FAIL now; PASS before).
+
+**Rule from now on:** the lateness figure is only ever used relatively (its change within one playback start).
+Never compare an absolute lateness with a threshold; the absolute value carries an unknown clock offset.
+
+**Checks on the MacBook after the fix** (release build, fake outputs, `--depth 6 --realtime --warmup 5`):
+
+| | Before the fix | After the fix |
+|---|---|---|
+| Fake overload, 4 fakes, slow x1.2 on output 1, 30 s, handling off | output 1 overloaded, late=1500 of 1501, lateness +5832.6 ms; outputs 2-4 healthy, followerRepeated=301; loop 20.020 ms | output 1 overloaded, late=1500 of 1500, relLateness +5819.5 ms; outputs 2-4 healthy, followerRepeated=299; loop 20.020 ms |
+| Same, handling on | output 1 overloaded, recovered 3 times (2 after warm-up, 12 frames), then `recovery-paused`; outputs 2-4 late=0 dropped=0, 0 repeats; loop 16.683 ms; 4 pacer timeouts; old verdict PASS | output 1 overloaded, recovered 3 times (2 after warm-up, 13 frames), then `recovery-paused`; outputs 2-4 late=0 dropped=0, 0 repeats; loop 16.683 ms; 1 pacer timeout; verdict (expect overload) PASS |
+| Healthy, 6 fakes, none slow, 120 s, handling off / on | not run before the fix (the fakes measure lateness against their own start, so they never showed the Studio offset) | off: all six healthy late=0 dropped=0, relLateness -0.4 to -0.2 ms, loop 16.683 ms, PASS. on: all six healthy, recovered=0 recoveries=0, relLateness -0.3 to +2.3 ms, no health/overload/pacer events, pacer stayed on output 1 (8 pacer timeouts, 8 software-paced frames), loop 16.684 ms, PASS (expect healthy) |
+
+### Studio run commands (overload handling)
+
+Run the healthy cabled layout FIRST and require `recovered=0` (verdict PASS with expect healthy) before
+trusting the overload case:
+
+    scripts/overload-check.sh ~/path/to/StageEngine 0,1,2,3,6,7                 # healthy: expect healthy (default)
+    OVERLOAD_EXPECT=overload scripts/overload-check.sh ~/path/to/StageEngine 4,5,6,7,0,1   # 4 on DL 201-204 + 2 on DL 101-104
+
+For the healthy run, every output must show `healthy ... recovered=0 recoveries=0` with `relLateness` near 0,
+and no `overload:` or `pacer: ... -> the software clock` line. For the overload case, the outputs on DL 201-204
+should be marked `overloaded` from the late counter (about 100% late), the two DL 101-104 outputs should stay
+clean, and the loop should stay at 16.683 ms. (Four outputs on DL 201-204 fail only while the other card also
+runs, hence the two extra outputs.)
 
 ## Not yet tested
 

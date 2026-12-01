@@ -467,12 +467,86 @@ Never compare an absolute lateness with a threshold; the absolute value carries 
 | Same, handling on | output 1 overloaded, recovered 3 times (2 after warm-up, 12 frames), then `recovery-paused`; outputs 2-4 late=0 dropped=0, 0 repeats; loop 16.683 ms; 4 pacer timeouts; old verdict PASS | output 1 overloaded, recovered 3 times (2 after warm-up, 13 frames), then `recovery-paused`; outputs 2-4 late=0 dropped=0, 0 repeats; loop 16.683 ms; 1 pacer timeout; verdict (expect overload) PASS |
 | Healthy, 6 fakes, none slow, 120 s, handling off / on | not run before the fix (the fakes measure lateness against their own start, so they never showed the Studio offset) | off: all six healthy late=0 dropped=0, relLateness -0.4 to -0.2 ms, loop 16.683 ms, PASS. on: all six healthy, recovered=0 recoveries=0, relLateness -0.3 to +2.3 ms, no health/overload/pacer events, pacer stayed on output 1 (8 pacer timeouts, 8 software-paced frames), loop 16.684 ms, PASS (expect healthy) |
 
+### Pacer on the software clock on a healthy rig, 2026-12-01
+
+**Finding.** After the false-positive fix, the healthy cabled layout (`--decklink 0,1,2,3,6,7`, six outputs,
+1080p59.94, 120 s, handling ON) showed every output `healthy`, `recovered=0`, relative lateness about +1 ms,
+late=0 dropped=0, and a render loop at 16.683 ms, but the pacer never followed a card:
+
+    health: ... pacerTimeouts=7282 softwarePacedFrames=7197      (7197 frames rendered)
+    lead output: wait mean=15.582ms p99=17.067ms max=17.067ms   (handling off: mean=0.833ms p99=12.0ms max=18.9ms)
+    pacer: [screen 1] finished no frame across two missed deadlines ...; passed over for 1.0 s     (about 20 hand-overs)
+
+Every wait on the lead output timed out, so every frame was paced by the monotonic software clock. That holds
+16.683 ms, so the loop looked fine, but it is not tied to any card clock: against a card clock that differs by
+tens of ppm the queues drift to underrun or overrun within minutes to hours. `overload-check.sh` said "pacer
+stayed on the cards" and PASS because it only looked for a `-> the software clock` event, and the fallback to
+the software clock here was never an event: it is what a missed wait does.
+
+**Cause.** A missed wait is followed by a frame that is rendered "as a follower" for the lead output, and the
+follower rule lets a follower queue up to depth + 1 (`CanvasRunner.swift:226`, `SpikeRunner.swift:307`/`318`
+before this change), while the pacer asks for room with "fewer than depth queued" (`DeckLinkOutputBridge.mm:995`,
+`buffered < _depth`). One timeout is enough to start it: the lead sits at depth waiting for the start group to
+start playback (all six outputs must pre-roll; the bridge waits up to 2 s), its wait times out after one frame
+plus 8 ms (`OutputSupervisor.swift:122-124`), the frame is rendered with `pacer: nil`, and the lead, now a
+follower, is topped up from depth to depth + 1. Once playback runs, the lead needs TWO completions to get below
+depth, which does not fit in one frame plus 8 ms; every wait times out, the frame is rendered on the software
+clock, and the follower rule tops the lead up to depth + 1 again. Self-sustaining: pacerTimeouts equals frames,
+and the "stalled" rule (two misses without a finished frame) hands the pace to the next output, which gets into
+the same state. It was invisible in the earlier 8-hour soak because handling off never treats the lead as a
+follower. The start-group timeout is the trigger the simulation reproduces; any single missed wait with the lead at depth
+starts the same state, and the Studio run has not been repeated with this fix yet (see the run commands below).
+(Checked against the candidates in the brief: the deadline origin is fine, the bound is longer than a
+frame, the counter comparison is fine, a true wait is not counted as a timeout.)
+
+**Reproduction (simulation, `PacerTests`).** A discrete-event world with a simulated clock: six card-like outputs
+(depth 6; one frame per 16.683 ms phased independently of the render thread, queue held at depth, `waitForRoom`
+released by completions, a start group), driven by the same loop as `CanvasRunner` (encode 3 ms, GPU 4 ms, then
+submit with the follower rules). With a start group that takes 60 ms:
+
+| | frames in 30 s | pacerTimeouts | softwarePacedFrames |
+|---|---|---|---|
+| before (old follower rule) | 1798 | 1798 | 1798 |
+| after | 3597 (60 s) | 0 | 0 |
+
+(The fake outputs in the app start independently of the render thread and have no start group, so
+`--fake-outputs` does not reproduce it.)
+
+**Fix.**
+- The output that currently sets the pace is never topped above its target depth (`OutputSupervisor.queueCeiling`,
+  used by both runners). A timeout is then a one-frame event: that frame is rendered on the software clock and the
+  next wait finds room again. Other outputs still may run one frame ahead.
+- Waits of an output that has not started playback yet (`playbackStarts == 0`) are not missed deadlines for the
+  first 3 s (`startupGrace`): the card has nothing to complete before the start group starts it.
+- Software clock servo. While frames are paced by the software clock, the period is trimmed from the first healthy
+  output's own progress: error = frames rendered minus frames that output finished since the episode began (it
+  grows by one frame every 167 s at 100 ppm and does not hide behind the queue ceiling), PI controller
+  (`OutputSupervisor.servoLocked`: kp 100 ppm per frame, ki 0.5 ppm per frame per second), at most 300 ppm, and it holds
+  when the output finishes nothing for 1 s. The health line prints `softwareClockTrim=`. In the simulation, with
+  the cards 100 / -100 / 50 / -50 ppm off and every frame on the software clock for one hour: trim settles at
+  minus the card's skew, late=0, skipped frames 0; without the servo the same hour underruns (+100 ppm) or skips
+  frames (-100 ppm).
+- `overload-check.sh`, expect healthy, handling on: FAIL if `softwarePacedFrames` or `pacerTimeouts` is more than
+  1% of the frames, or any pacer hand-over / "passed over" event appears. The summary prints frames,
+  softwarePacedFrames, pacerTimeouts and hand-overs. `test-overload-check.sh` has the 2026-12-01 Studio numbers as
+  a stand-in log (FAIL), the clean log (PASS) and the overload case (PASS in overload mode).
+
+**Checks on the MacBook after this fix** (release build, fake outputs): healthy 6 fakes, 60 s, handling on:
+all six healthy, recovered=0, no events, loop 16.683 ms, 2 pacer timeouts / 2 software frames in 3601 frames,
+PASS. Fake overload (4 fakes, slow x1.2 on output 1, 30 s): output 1 overloaded and recovered twice, outputs 2-4
+late=0 dropped=0, loop 16.683 ms, PASS (expect overload). 10-minute run, 6 fakes in a 2x3 layout, handling on:
+footprint 314.5 MB at every report, peak 333 MB, all six healthy, 35,969 frames at 16.683 ms. Package tests:
+243 (233 before plus 10 pacer tests).
+
 ### Studio run commands (overload handling)
 
-Run the healthy cabled layout FIRST and require `recovered=0` (verdict PASS with expect healthy) before
-trusting the overload case:
+Run the healthy cabled layout FIRST and require `recovered=0`, `softwarePacedFrames` near 0 (a handful from
+startup at most; the script fails above 1% of the frames) and `pacerTimeouts` near 0 (under 0.1%) before
+trusting the overload case (verdict PASS with expect healthy):
 
-    scripts/overload-check.sh ~/path/to/StageEngine 0,1,2,3,6,7                 # healthy: expect healthy (default)
+    scripts/overload-check.sh ~/path/to/StageEngine 0,1,2,3,6,7                 # healthy: expect healthy (default), 30 s
+    OVERLOAD_SECONDS=120 scripts/overload-check.sh ~/path/to/StageEngine 0,1,2,3,6,7        # the 120 s run
+    OVERLOAD_SECONDS=1200 scripts/overload-check.sh ~/path/to/StageEngine 0,1,2,3,6,7       # 20 min: lowestBuffered must not creep down
     OVERLOAD_EXPECT=overload scripts/overload-check.sh ~/path/to/StageEngine 4,5,6,7,0,1   # 4 on DL 201-204 + 2 on DL 101-104
 
 For the healthy run, every output must show `healthy ... recovered=0 recoveries=0` with `relLateness` near 0,

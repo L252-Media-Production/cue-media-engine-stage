@@ -11,7 +11,7 @@ import Foundation
 /// Behaves like `DeckLinkOutputSink` as far as the runners can see:
 /// - frames are queued; "playback" starts once `depth` frames are queued, as in `DeckLinkOutputBridge`;
 /// - from then on a GCD timer takes one frame off the queue per tick and releases its pixel buffer, as
-///   the card does when a frame completes. The tick is 1/59.94 s, times `slowFactor` for a slow output;
+///   the card does when a frame completes. The tick is one frame (1/59.94, 1/29.97 or 1/30 s), times `slowFactor` for a slow output;
 /// - every queued frame has a display slot (frame k of the stream ends at playback start + (k+1) frames),
 ///   and its lateness is the time it is taken off the queue minus the end of its slot, as the bridge
 ///   measures it on the card;
@@ -26,7 +26,8 @@ import Foundation
 ///   submits pre-roll from slot 0 and the clock restarts, as the bridge restarts scheduled playback.
 final class FakePacedOutputSink: PacedOutputSink {
     let name: String
-    let frameRate = 60000.0 / 1001.0
+    let frameRate: Double
+    let rate: OutputFrameRate
     let targetDepth: Int
     /// 1.0 = real time; 1.2 = the fake card shows a frame every 1.2 frame times.
     let slowFactor: Double
@@ -61,8 +62,10 @@ final class FakePacedOutputSink: PacedOutputSink {
     private let clockQueue: DispatchQueue
     private var clock: DispatchSourceTimer?
 
-    init(index: Int, depth: Int, slowFactor: Double = 1.0) {
+    init(index: Int, depth: Int, slowFactor: Double = 1.0, rate: OutputFrameRate = .default) {
         targetDepth = depth
+        self.rate = rate
+        frameRate = rate.framesPerSecond
         self.slowFactor = slowFactor
         frameNs = UInt64((1_000_000_000.0 / frameRate).rounded())
         let slow = slowFactor == 1.0 ? "" : String(format: ", slow x%.2f", slowFactor)
@@ -177,7 +180,7 @@ final class FakePacedOutputSink: PacedOutputSink {
         return recovered
     }
 
-    /// The fake card's clock: one frame shown (and released) every 1/59.94 s times `slowFactor`.
+    /// The fake card's clock: one frame shown (and released) every frame time times `slowFactor`.
     private func startClock() {
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: clockQueue)
         let interval = Int((Double(frameNs) * slowFactor).rounded())

@@ -79,7 +79,7 @@ public final class CanvasRunner: @unchecked Sendable {
         let frameDuration = 1.0 / sinks[0].frameRate
         let finished = DispatchSemaphore(value: 0)
         let thread = Thread { [self] in
-            RealtimeThread.promoteCurrentThread()
+            RealtimeThread.promoteCurrentThread(periodMs: frameDuration * 1000.0)
             var n: UInt32 = 0
             while !stopRequested() {
                 let step = autoreleasepool { renderLoopIteration(frameNumber: &n, frameDuration: frameDuration) }

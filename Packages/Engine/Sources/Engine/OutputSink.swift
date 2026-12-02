@@ -48,7 +48,7 @@ public final class NullOutputSink: OutputSink {
 /// An output with its own hardware clock (for example an SDI card). The render loop is paced by
 /// the output instead of a software timer, so the two can never drift apart.
 public protocol PacedOutputSink: OutputSink {
-    /// Frames per second of the output's own clock (59.94 for 1080p59.94).
+    /// Frames per second of the output's own clock (59.94, 29.97 or 30: see `OutputFrameRate`).
     var frameRate: Double { get }
 
     /// Block until the output can take another frame, or until the timeout passes.

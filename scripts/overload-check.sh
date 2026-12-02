@@ -19,6 +19,7 @@
 #   OVERLOAD_SLOW_FACTOR  fake runs: slow factor of the slow output (default 1.2; 1 = no slow output)
 #   OVERLOAD_SLOW_OUTPUTS fake runs: which fakes are slow, 0-based (default 0; empty = no slow output)
 #   OVERLOAD_FAKES        fake runs: number of fake outputs (default 4)
+#   OVERLOAD_FRAME_RATE   5994 | 2997 | 30: passed to StageEngine as --frame-rate (default: not passed, 5994)
 #   OVERLOAD_VIDEO        optional video covering the canvas
 #   OVERLOAD_OUT          parent folder for the timestamped log folder (default: current folder)
 #
@@ -27,7 +28,8 @@
 # for each run. "Marked overloaded" means the final health line shows `overloaded` or any `health: ... ->
 # overloaded` event appears (warm-up included); "recovery" means any `overload: ... recovered` event or a
 # non-zero recovered=/recoveries= on the final health line; "left the cards" means any
-# `pacer: ... -> the software clock` event. Loop at rate = render loop mean within 0.5% of 16.683 ms.
+# `pacer: ... -> the software clock` event. Loop at rate = render loop mean within 0.5% of the `target=` on the
+# render loop line (16.683 ms at 59.94, 33.367 at 29.97, 33.333 at 30; 16.683 if the line has no target).
 #
 #   expect healthy, off run: FAIL if any output is marked overloaded, any output has late or dropped
 #                            frames, or the loop is not at rate.
@@ -57,6 +59,8 @@ judge() {
     [ -r "$log" ] || { echo "FAIL (cannot read $log)"; return; }
     local mean health events
     mean=$(grep '^render loop:' "$log" | tail -1 | sed -n 's/.* mean=\([0-9.]*\)ms.*/\1/p')
+    local target
+    target=$(grep '^render loop:' "$log" | tail -1 | sed -n 's/.* target=\([0-9.]*\)ms.*/\1/p')
     health=$(grep '^health     :' "$log" | tail -1)
     # Counts of events over the whole log (warm-up included: counters are reset after warm-up, events are not).
     local flagged recovered_events software
@@ -69,7 +73,7 @@ judge() {
     frames=$(grep '^render loop:' "$log" | tail -1 | sed -n 's/^render loop: frames=\([0-9]*\).*/\1/p')
     handovers=$(grep -cE '^pacer: .*(->|passed over)' "$log")
     [ "$expect" = overload ] && [ "$mode" = off ] && { echo "NOT JUDGED (expect overload: the off run is for comparison)"; return; }
-    echo "$health" | awk -v mean="${mean:-0}" -v mode="$mode" -v expect="$expect" \
+    echo "$health" | awk -v mean="${mean:-0}" -v target="${target:-16.683}" -v mode="$mode" -v expect="$expect" \
         -v flagged="$flagged" -v recev="$recovered_events" -v software="$software" \
         -v frames="${frames:-0}" -v handovers="$handovers" '
         function val(field,   v) { v = field; sub(/^[^=]*=/, "", v); return v + 0 }
@@ -95,7 +99,7 @@ judge() {
             }
         }
         END {
-            loop_ok = (mean >= 16.60 && mean <= 16.77)
+            loop_ok = (mean >= target * 0.995 && mean <= target * 1.005)
             why = ""
             pacing = ""
             if (mode == "on" && timeouts >= 0) pacing = sprintf(", frames=%d softwarePacedFrames=%d pacerTimeouts=%d hand-overs=%d", frames, swframes, timeouts, handovers)
@@ -169,6 +173,12 @@ EXPECT="${OVERLOAD_EXPECT:-$DEFAULT_EXPECT}"
 case "$EXPECT" in healthy|overload) ;; *) die "OVERLOAD_EXPECT must be healthy or overload" ;; esac
 [ "$COUNT" -ge 1 ] && [ "$COUNT" -le 8 ] || die "need 1 to 8 outputs, got $COUNT"
 CANVAS="$((1920 * COUNT))x1080"
+RATE_ARGS=""
+if [ -n "${OVERLOAD_FRAME_RATE:-}" ]; then
+    case "$OVERLOAD_FRAME_RATE" in 5994|2997|30) ;; *) die "OVERLOAD_FRAME_RATE must be 5994, 2997 or 30" ;; esac
+    RATE_ARGS="--frame-rate $OVERLOAD_FRAME_RATE"
+    LABEL="$LABEL, --frame-rate $OVERLOAD_FRAME_RATE"
+fi
 
 if [ -n "${OVERLOAD_VIDEO:-}" ]; then
     [ -r "$OVERLOAD_VIDEO" ] || die "cannot read $OVERLOAD_VIDEO"
@@ -186,10 +196,10 @@ for MODE in off on; do
     echo "--- overload handling $MODE" | tee -a "$SUMMARY"
     # shellcheck disable=SC2086
     if [ -n "${OVERLOAD_VIDEO:-}" ]; then
-        "$BIN" --canvas "$CANVAS" $OUTPUT_ARGS --video "$OVERLOAD_VIDEO" --depth 6 --realtime \
+        "$BIN" --canvas "$CANVAS" $OUTPUT_ARGS $RATE_ARGS --video "$OVERLOAD_VIDEO" --depth 6 --realtime \
             --seconds "$SECS" --warmup "$WARMUP" --report-every 10 --overload-handling "$MODE" > "$LOG" 2>&1
     else
-        "$BIN" --canvas "$CANVAS" $OUTPUT_ARGS --depth 6 --realtime \
+        "$BIN" --canvas "$CANVAS" $OUTPUT_ARGS $RATE_ARGS --depth 6 --realtime \
             --seconds "$SECS" --warmup "$WARMUP" --report-every 10 --overload-handling "$MODE" > "$LOG" 2>&1
     fi
     STATUS=$?

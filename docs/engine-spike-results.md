@@ -334,7 +334,8 @@ to about 49.5 fps, because the engine falls behind instead of dropping frames.
 
 ### Roadmap items
 
-1. 29.97/30 output modes (half a unit per output; four outputs on DL 201-204, eight on the rig).
+1. 29.97/30 output modes (half a unit per output; four outputs on DL 201-204, eight on the rig). Engine side done
+   with `--frame-rate` (2026-12-01); the Studio runs are still to do.
 2. Engine overload handling: drop frames and resync instead of sliding behind (prompt 05).
 3. The Output Setup capacity warning (weighted units per card; a feature branch in the UI repo), when a card has
    more load than its measured ceiling.
@@ -409,6 +410,57 @@ Both cards together, bare, 120 s:
    sub-device clocks (values like +1e8 ms) and are meaningless as lateness.** In the bare test the `spread`
    column (max - min) is the useful number. The overload monitor false positive caused by this is described in
    [Overload handling](#overload-handling-2026-11-30).
+
+## Output frame rate switch (`--frame-rate`), 2026-12-01
+
+One canvas-wide output rate per run: `--frame-rate 5994|2997|30` (default `5994`, so a run without the flag
+behaves as before). It applies to every output of the run (DeckLink, NDI and fake) in the canvas and spike
+paths; `--bare-outputs` keeps its own `--bare-rate`. Why: the bare card test found that four outputs per card and
+eight outputs across both cards run clean at 29.97 and 30, while at 59.94 one card carries three (see
+[Bare card output test results](#bare-card-output-test-results-and-per-card-ceilings-2026-12-01)). Mixed rates per
+screen are not supported.
+
+**What it changes**
+- `OutputFrameRate` (Engine package) is the one source of the rate: exact time scale and frame duration
+  (60000/1001, 30000/1001, 30/1), CLI token, display name.
+- DeckLink: the bridge enables the matching 1080p mode, checks `DoesSupportVideoMode` for that rate in 8-bit YUV
+  before anything is started (the error names the rate and the card), and takes the schedule duration and time
+  scale from the display mode. `--list-decklink` adds `1080p29.97 YUV=` and `1080p30 YUV=` after the existing
+  `1080p59.94 YUV=` field.
+- Fake outputs model 29.97 and 30 (clock, `frameRate`); NDI senders announce 30000/1001 or 30/1 and the clocked
+  sender limits to that rate.
+- The render loops, the pacer deadline (one frame plus 8 ms), the software clock, the loop's `target=` and the
+  real-time thread period all come from the lead output's frame rate. The 8 ms pacer margin is a fixed time,
+  not a frame count, and is unchanged.
+- `scripts/overload-check.sh` reads the target from the `render loop: ... target=` field (±0.5%) and takes
+  `OVERLOAD_FRAME_RATE` to pass `--frame-rate`.
+
+**Fake results (Mac, no hardware), `--canvas 7680x2160 --fake-outputs 8`, 60 s, depth 6, `--realtime`:**
+
+| Rate | Render loop mean | Target | Skipped ticks | Late loop frames | Health |
+|---|---|---|---|---|---|
+| 29.97 | 33.367 ms | 33.367 ms | 0 | 0 | all healthy |
+| 30 | 33.333 ms | 33.333 ms | 0 | 0 | all healthy |
+| 59.94 | 16.683 ms | 16.683 ms | 0 | 11 of 3597 | all healthy |
+
+**10-minute memory run** (`--canvas 11520x1080 --fake-outputs 6 --frame-rate 2997 --depth 6 --realtime`, report
+every 60 s): footprint 291 MB at the first report, 311 MB, then 315.1 MB from minute 4 to the end (flat). Render
+loop mean 33.361 ms against target 33.367 ms over 17,988 frames, 0 late loop frames, 0 skipped ticks, 0 video
+underruns, all six outputs healthy.
+
+**Not covered**
+- Hardware: no DeckLink or NDI run was possible on the laptop. The Studio checks are in the PR description.
+- **IMAG (SDI input) caveat.** The DeckLink input bridge is still fixed at 59.94. At a 29.97 or 30 canvas the
+  output takes one captured frame per output frame and skips the rest, about half of the input frames (shown as
+  `skipped input frames` in the sdi line). The picture is smooth but has half the motion resolution, latency
+  stays bounded by the queue target, and a repeat appears when a slow input arrives late. The engine prints a note
+  when `--sdi-in` is used at a rate other than 59.94. Not changed; decide later whether the input should follow the
+  rate.
+- Video files: `VideoLoopSource` picks the frame by time, so a 59.94 file on a 29.97 canvas shows every other
+  frame and a 29.97 file on a 59.94 canvas repeats each frame. Checked with 6 s test clips at both rates on a 1-output fake canvas (20 s): the loop held its rate in all four
+  combinations with no pile-up (the decoder queue is bounded and drained by time). The 1 to 2 video underruns per
+  20 s are the loop restart seam (the clip is 6 s long), not the rate. Nothing needed changing.
+- Per-screen rates, 25/50 fps, 720p/4K, 10-bit output, the UI and genlock.
 
 ## Overload handling, 2026-11-30
 

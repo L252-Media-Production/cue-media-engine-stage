@@ -48,7 +48,7 @@ public final class NullOutputSink: OutputSink {
 /// An output with its own hardware clock (for example an SDI card). The render loop is paced by
 /// the output instead of a software timer, so the two can never drift apart.
 public protocol PacedOutputSink: OutputSink {
-    /// Frames per second of the output's own clock (59.94 for 1080p59.94).
+    /// Frames per second of the output's own clock (59.94, 29.97 or 30: see `OutputFrameRate`).
     var frameRate: Double { get }
 
     /// Block until the output can take another frame, or until the timeout passes.
@@ -66,4 +66,27 @@ public protocol PacedOutputSink: OutputSink {
 
     /// Short human-readable status for the report (late and dropped counters, queue depth).
     func statusSummary() -> String
+
+    /// Extra report lines printed under the status line (for example driver-call timing). Empty by default.
+    func diagnosticLines() -> [String]
+
+    /// The counters `OutputHealthMonitor` needs, or nil if this output does not report them (the
+    /// output is then not monitored or recovered). Nil by default.
+    func healthSample() -> OutputHealthSample?
+
+    /// Bring an overloaded output back to real time: drop what is queued, stop playback, and start
+    /// again from a fresh pre-roll on the following submits. Returns the number of frames that were
+    /// queued, or nil if the output cannot recover (not playing, or not supported). Nil by default.
+    func recoverFromOverload() -> Int?
+
+    /// Frames skipped by recoveries since the last reset (flushed, or not scheduled while the output
+    /// restarted). 0 by default.
+    var recoveredFrames: UInt64 { get }
+}
+
+public extension PacedOutputSink {
+    func diagnosticLines() -> [String] { [] }
+    func healthSample() -> OutputHealthSample? { nil }
+    func recoverFromOverload() -> Int? { nil }
+    var recoveredFrames: UInt64 { 0 }
 }

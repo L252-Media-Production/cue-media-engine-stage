@@ -18,7 +18,7 @@ One native macOS app that combines the ProPresenter / FreeShow content model (so
 
 ## Hardware (known)
 - Test Macs: M1 Pro MacBook Pro, M1 Max Mac Studio, base M5 Mac mini.
-- Capture and output: 5 Blackmagic DeckLink Duo 2 cards (4 SDI connectors each, each set to in or out, up to 1080p60). Real use is 2 cards at a time, each Mac with one Sonnet Echo III Thunderbolt chassis (one chassis per Mac). Two Macs can be tested at the same time.
+- Capture and output: 5 Blackmagic DeckLink Duo 2 cards (4 SDI connectors each, each set to in or out, up to 1080p60). Real use is 2 cards at a time, each Mac with one Sonnet Echo Express SE-III Thunderbolt chassis (one chassis per Mac). Two Macs can be tested at the same time.
 - Real setups typically use 2 stage displays (DSMs) over SDI.
 - Largest possible canvas, not the current one: two 1080p projectors at the sides and two portrait TVs at centre stage, about 6000x1920. Downstage monitors are separate outputs, not part of the canvas.
 

@@ -9,7 +9,7 @@ operator screen, editor, sheet, menu and dialog the app is meant to have.
   [../design-v0.md](../design-v0.md)).
 - **Snapshot in this repo:** [source/project/](source/project/) holds the board files and
   `canvas.json` byte for byte, as of artifact version `1795369998-1dcd` (fetched 2026-11-22), except
-  `Main.dc.html`, which matches version `1796786200-c56a` (2026-12-09, see below).
+  `Main.dc.html`, which matches version `1796787239-599d` (2026-12-09, see below).
   The files load `support.js` and the artifact runtime, which are not copied, so they do not
   render on their own. Open the link to view them. Refresh the snapshot when the artifact changes.
 
@@ -37,7 +37,10 @@ Before and after: [critique-2026-12-09/](critique-2026-12-09/) (dark and light).
 - **Slide cards:** the footer is filled with the song group's colour; text is white, or `#111` where white is below
   4.5:1 (olive, green, teal).
 - **Audio tab** is as tall as its content; the column's chrome shows below it.
-- **Status bar:** dots are grey while healthy and coloured only for a fault.
+- **Status bar:** while everything is healthy, one green dot and "All systems OK" (its tooltip lists every part). When
+  something is wrong, only the parts with a problem are shown, each saying what is wrong, for example
+  "Engine · Dropped ends: 2" or "Outputs 2 / 3" (amber, red when every output is offline). Dropped frames and fps stay
+  on the right. The board draws the healthy state; the fault state is in [critique-2026-12-09/status-fault.png](critique-2026-12-09/status-fault.png).
 - **Monitor:** LIVE is said once, by the output picker's chip. No red border and no red dot (BLACK and TEST keep amber).
 
 ## Reading the index

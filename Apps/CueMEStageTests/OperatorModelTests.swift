@@ -300,6 +300,30 @@ final class OperatorModelTests: XCTestCase {
         XCTAssertNil(model.level, "neutral: nothing assigned on this Mac")
     }
 
+    func testStatusSummaryIsOneGreenItemUntilSomethingIsWrong() async throws {
+        let client = MockStageClient(library: lib)
+        var s = await client.currentState
+        var summary = StatusSummaryModel(state: s)
+        XCTAssertTrue(summary.isHealthy, "the sample rig is healthy")
+        XCTAssertEqual(summary.problems, [])
+        XCTAssertEqual(StatusSummaryModel.okText, "All systems OK")
+        XCTAssertTrue(summary.okHelp.contains("Engine counters clean"), "the tooltip still lists every part")
+
+        s.audio.counters = AudioCounters(droppedEnds: 2)
+        summary = StatusSummaryModel(state: s)
+        XCTAssertEqual(summary.problems.map(\.text), ["Engine · Dropped ends: 2"], "only the part with the problem")
+        XCTAssertEqual(summary.problems.map(\.severity), [.warning])
+
+        let first = try XCTUnwrap(s.outputs.first)
+        await client.simulateOutput(first.outputID, health: .offline, droppedFrames: 0)
+        s = await client.currentState
+        let outputs = OutputsStatusModel(state: s)
+        summary = StatusSummaryModel(state: s)
+        XCTAssertEqual(summary.problems.map(\.text), [outputs.text], "engine counters clean again in the client's state")
+        XCTAssertEqual(summary.problems.first?.severity, outputs.level == .offline ? .fault : .warning)
+        XCTAssertFalse(summary.isHealthy)
+    }
+
     func testOutputsCountIgnoresUnavailableConnectors() async throws {
         var s = await state([])
         let connector = try XCTUnwrap(s.outputScreens.compactMap { s.connectorID(for: $0.screenID) }.first)

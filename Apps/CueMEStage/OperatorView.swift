@@ -577,8 +577,9 @@ struct AudioDiagnosticsPanel: View {
 
 // MARK: Status
 
-/// The status bar (Main.dc.html L680): 28 pt, 11 pt dim text, 8 pt dots; Dropped and fps in mono on the right. The dots
-/// are grey while everything is healthy and coloured only for a fault (decided 2026-12-09).
+/// The status bar (Main.dc.html L680): 28 pt, 11 pt dim text, 8 pt dots; Dropped and fps in mono on the right. While
+/// everything is healthy the left side is one green "All systems OK"; otherwise it lists only the parts with a problem
+/// (`StatusSummaryModel`, decided 2026-12-09).
 private struct StatusBar: View {
     let state: StageState
     let lastEvent: StageEvent?
@@ -598,25 +599,30 @@ private struct StatusBar: View {
                 .help("\(description). Click to turn it off")
                 .accessibilityLabel("Test pattern running: \(description)")
             }
-            let engine = EngineChipModel(counters: state.audio.counters)
+            let summary = StatusSummaryModel(state: state)
+            // One green item while healthy; otherwise only what has a problem (2026-12-09). Each opens the
+            // engine's audio diagnostics.
             Button { showDiagnostics.toggle() } label: {
-                StatusItem(text: "Engine", dot: engine.isAlert ? theme.warning : theme.textSecondary)
+                HStack(spacing: ThemeTokens.spacingL) {
+                    if summary.isHealthy {
+                        StatusItem(text: StatusSummaryModel.okText, dot: theme.ok)
+                            .help(summary.okHelp)
+                    } else {
+                        ForEach(summary.problems, id: \.text) { problem in
+                            StatusItem(text: problem.text, dot: problem.severity == .fault ? theme.danger : theme.warning)
+                                .foregroundStyle(theme.textPrimary)
+                                .help(problem.help)
+                        }
+                    }
+                }
             }
             .buttonStyle(.plain)
-            .help(engine.tooltip + "\nClick for audio diagnostics")
             .accessibilityHint("Shows the audio diagnostics")
             .popover(isPresented: $showDiagnostics, arrowEdge: .top) {
                 AudioDiagnosticsPanel(state: state, send: send)
                     .frame(width: 640, height: 200)
                     .modifier(Themed())
             }
-            StatusItem(text: outputs.text, dot: outputs.level.map(color) ?? theme.textSecondary)
-                .help(outputs.tooltip)
-            // No IMAG input state in StageState yet: the board's label with a dash.
-            StatusItem(text: "IMAG —", dot: theme.textSecondary)
-                .help("IMAG input: not reported by the engine in v0.1")
-            StatusItem(text: "Audio · \(state.audio.transport.label)", dot: audioColor)
-                .help("Audio transport")
             Spacer(minLength: 0)
             if case let .commandRejected(_, reason) = lastEvent {
                 Text("Refused: \(reason)").foregroundStyle(theme.warning).lineLimit(1)
@@ -637,18 +643,6 @@ private struct StatusBar: View {
         .padding(.horizontal, 14)
         .frame(height: OperatorLayout.statusBarHeight)
         .background(theme.surface) // --chrome (Main.dc.html L680)
-    }
-
-    /// Transport is not a fault, so the audio dot stays grey: the status bar is coloured only for errors.
-    private var audioColor: Color { theme.textSecondary }
-
-    /// Healthy is grey; only a degraded or offline output colours the dot.
-    private func color(_ health: OutputStatus.Health) -> Color {
-        switch health {
-        case .ok: theme.textSecondary
-        case .degraded: theme.warning
-        case .offline: theme.danger
-        }
     }
 }
 

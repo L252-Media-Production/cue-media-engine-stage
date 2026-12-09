@@ -262,7 +262,7 @@ private struct ConnectorTile: View {
                         .foregroundStyle(theme.textSecondary)
                     Text(connector.label).font(ThemeTokens.mono(11, weight: .bold))
                     Spacer(minLength: 0)
-                    if onCanvas { Text("CANVAS").font(ThemeTokens.mono(9, weight: .bold)).foregroundStyle(theme.accent) }
+                    if onCanvas { Text("CANVAS").font(ThemeTokens.mono(ThemeTokens.minTextSize, weight: .bold)).foregroundStyle(theme.accentText) }
                 }
                 Group {
                     if !connector.available {

@@ -100,7 +100,7 @@ private struct SongSlideList: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: closed ? "chevron.right" : "chevron.down")
-                                        .font(.system(size: 9, weight: .bold))
+                                        .font(.system(size: ThemeTokens.minTextSize, weight: .bold))
                                         .frame(width: 12)
                                     Text(group.name).fontWeight(.bold).lineLimit(1)
                                     Spacer()
@@ -370,7 +370,7 @@ private struct SlideCanvas: View {
             LinearGradient(colors: theme.slideGradient, startPoint: .topLeading, endPoint: .bottomTrailing)
             if let slide = model.currentSlide {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Text: Slide Text").font(ThemeTokens.mono(9)).foregroundStyle(theme.accent)
+                    Text("Text: Slide Text").font(ThemeTokens.mono(ThemeTokens.minTextSize)).foregroundStyle(theme.accentText)
                     TextEditor(text: Binding(get: { model.slideText(slide.id) }, set: { model.typeSlide(slide.id, $0) }))
                         .font(.system(size: 34 * scale, weight: .semibold))
                         .multilineTextAlignment(.center)

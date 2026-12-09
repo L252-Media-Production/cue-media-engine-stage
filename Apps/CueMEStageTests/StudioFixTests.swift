@@ -245,11 +245,13 @@ final class StudioFixTests: TempFolderTestCase {
         for (name, area) in [("grid", grid), ("monitor", monitor)] {
             XCTAssertEqual(try pixels(of: (0x4D, 0xA3, 0xFF), in: hosting, rect: area), 0, "\(name): no next (preview) marking")
             XCTAssertEqual(try pixels(of: (0x47, 0xC8, 0x6E), in: hosting, rect: area), 0, "\(name): nor in the ok/accent green")
-            XCTAssertGreaterThan(try pixels(of: (0xE5, 0x48, 0x3F), in: hosting, rect: area), 100, "\(name): sanity, the live red is drawn")
         }
-        let statusBar = NSRect(x: 0, y: size.height - 22, width: 400, height: 22)
-        XCTAssertGreaterThan(try pixels(of: (0x47, 0xC8, 0x6E), in: hosting, rect: statusBar), 0,
-                             "control: the detector sees that green where it is drawn (the status dots)")
+        XCTAssertGreaterThan(try pixels(of: (0xE5, 0x48, 0x3F), in: hosting, rect: grid), 100, "grid: sanity, the live red is drawn")
+        XCTAssertEqual(try pixels(of: (0xE5, 0x48, 0x3F), in: hosting, rect: monitor), 0,
+                       "monitor: no red border; LIVE is said once, by the output picker's chip (2026-12-09)")
+        let whole = NSRect(origin: .zero, size: size)
+        XCTAssertGreaterThan(try pixels(of: (0x47, 0xC8, 0x6E), in: hosting, rect: whole), 0,
+                             "control: the detector sees that green where it is drawn (the Next button)")
         XCTAssertEqual(store.state.outputScreens.map(\.name), ["Left", "Stage", "Right"])
         XCTAssertEqual(MonitorChoice().screen(in: store.state)?.name, "Left", "one monitor: the first output screen by default")
         XCTAssertNotNil(store.state.nextSlide, "the data is still there")

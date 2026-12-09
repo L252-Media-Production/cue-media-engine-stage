@@ -7,11 +7,15 @@ chaining several computers together.
 
 It sits alongside [CueME](https://github.com/L252-Media-Production/cue-media-engine), the audio cue player.
 
-**Status:** engine spike. There is no operator UI yet (`CueMEStage` is a placeholder window), but the output
-engine already drives SDI from Metal: 1080p59.94 output paced by the card clock, a canvas cut into screens for
-several outputs, SDI input (IMAG) and NDI send and receive. Measured results, including a 4-hour two-card soak,
-are in [docs/engine-spike-results.md](docs/engine-spike-results.md). Not built yet: audio, the app/engine IPC,
-portrait output, and the editors. See [docs/design-v0.md](docs/design-v0.md).
+**Status:** v0 in progress. The operator UI (`CueMEStage`) is built: the three-column operator view with
+collections, playlists and a slide grid, the song editor (its own window per song), media and audio bins,
+messages and timers, the Clear block, output setup and the `.stg` studio file. It is not wired to the engine
+yet. The output engine (`StageEngine`) drives SDI from Metal: 1080p59.94 output paced by the card clock (29.97
+and 30 too), a canvas cut into screens with up to four outputs per card, overload handling that recovers outputs
+that fall behind, SDI input (IMAG) and NDI send and receive. Measured results, including a 4-hour two-card soak,
+are in [docs/engine-spike-results.md](docs/engine-spike-results.md). Not built yet: the app/engine IPC, audio in
+the app, portrait output and the remaining editors. See [docs/design-v0.md](docs/design-v0.md); the UI mockups
+are indexed in [docs/mockups/README.md](docs/mockups/README.md).
 
 ## Layout
 
@@ -20,9 +24,12 @@ portrait output, and the editors. See [docs/design-v0.md](docs/design-v0.md).
 | `Apps/StageEngine` | The output process (command-line tool). Runs the compositor and outputs. |
 | `Apps/StageEngine/DeckLink` | Objective-C++ bridge to the DeckLink API: SDI output and input. |
 | `Apps/StageEngine/NDI` | Objective-C++ bridge to the NDI SDK: send and receive. |
-| `Apps/CueMEStage` | The operator UI app (SwiftUI). Placeholder for now. |
-| `Packages/Engine` | Compositor, canvas, video loop and text layers, frame timing, the `OutputSink` protocol. Testable on its own. |
-| `docs/` | Design notes, SDK setup and spike results. |
+| `Apps/CueMEStage` | The operator UI app (SwiftUI): operator view, song editor, bins, messages and timers, studio file. |
+| `Apps/CueMEStageTests` | The app's hosted tests. |
+| `Packages/Engine` | Compositor, canvas, video loop and text layers, frame timing, output health and supervisor, the `OutputSink` protocol; `OutputDiagnostics` (C counters and pools for the DeckLink bridge). Testable on its own. |
+| `Packages/StageKit` | The contract between the operator UI and the engine: models, commands, state snapshot. Foundation only. |
+| `docs/` | Design notes, mockups, studio file format, SDK setup and spike results. |
+| `scripts/` | Hardware test matrices and the overload check. |
 | `vendor/` | Local SDKs. Not committed. |
 | `project.yml` | XcodeGen spec that generates the Xcode project. |
 
@@ -31,7 +38,7 @@ portrait output, and the editors. See [docs/design-v0.md](docs/design-v0.md).
 1. `brew install xcodegen`
 2. Copy the SDKs into `vendor/` as described in [docs/sdk-setup.md](docs/sdk-setup.md).
 3. `xcodegen generate` (creates `CueMEStage.xcodeproj`)
-4. Open `CueMEStage.xcodeproj`, choose the `StageEngine` scheme and run.
+4. Open `CueMEStage.xcodeproj`. Choose the `CueMEStage` scheme for the operator app, or `StageEngine` for the output engine.
 
 With no arguments, StageEngine times a bare clock for a few seconds. Set arguments under
 *Product > Scheme > Edit Scheme > Run > Arguments*, or pass them to the built tool in Terminal.
@@ -44,13 +51,22 @@ The common ones:
 --canvas 6000x1920 --screens "x,y,w,h;..."   canvas cut into screens, one per --decklink index
 --sdi-in 0 --sdi-buffer 2                    use an SDI input as the video source
 --ndi-list, --ndi-in NAME, --ndi-send NAME   NDI discovery, receive and send
+--frame-rate 5994|2997|30                    output rate of every output (1080p59.94 default, 29.97, 30); canvas and spike paths
 --realtime                                   real-time scheduling for the render thread
+--overload-handling on|off                   recover outputs that fall behind (default on)
 ```
 
 Each run ends with a report of frame timing, GPU and CPU-encode time, skipped ticks and video underruns, plus
-the card's own late and dropped counters when SDI is used. Run the package tests (they include a Metal shader
-smoke test) with `swift test --package-path Packages/Engine`. StageKit has its own package tests (`swift test --package-path Packages/StageKit`); the app's
-hosted tests (bundled fonts) run with `xcodebuild -project CueMEStage.xcodeproj -scheme CueMEStage test`.
+the card's own late and dropped counters when SDI is used, and a `health:` line (healthy, degraded or
+overloaded per output; see "Overload handling" in [docs/engine-spike-results.md](docs/engine-spike-results.md)).
+
+Tests:
+
+```
+swift test --package-path Packages/Engine        # engine, including a Metal shader smoke test and OutputDiagnostics
+swift test --package-path Packages/StageKit      # UI/engine contract
+xcodebuild -project CueMEStage.xcodeproj -scheme CueMEStage test   # app hosted tests (bundled fonts)
+```
 
 SDK and driver notes (including why the bridge uses the v14.2.1 DeckLink interfaces) are in
 [docs/sdk-setup.md](docs/sdk-setup.md).

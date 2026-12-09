@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .library(name: "Engine", targets: ["Engine"]),
         .library(name: "AudioCore", targets: ["AudioCore"]),
+        .library(name: "OutputDiagnostics", targets: ["OutputDiagnostics"]),
     ],
     targets: [
         .target(name: "Engine"),
@@ -18,5 +19,9 @@ let package = Package(
             dependencies: ["AudioCore"],
             resources: [.copy("Fixtures")]
         ),
+        // Lock-free counters and pools for the DeckLink output bridge (StageEngine). Plain C with no
+        // DeckLink dependency, so its logic is tested here without hardware.
+        .target(name: "OutputDiagnostics"),
+        .testTarget(name: "OutputDiagnosticsTests", dependencies: ["OutputDiagnostics"]),
     ]
 )

@@ -24,8 +24,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface NDISenderBridge : NSObject
 - (nullable instancetype)initWithName:(NSString *)name
                            clockVideo:(BOOL)clockVideo
+                   frameRateNumerator:(int)frameRateNumerator
+                 frameRateDenominator:(int)frameRateDenominator
                                 error:(NSError * _Nullable * _Nullable)error;
-/// Queue one frame (asynchronous). With clockVideo the call is rate-limited to 59.94 fps.
+/// Queue one frame (asynchronous). With clockVideo the call is rate-limited to the frame rate the sender
+/// was created with (60000/1001, 30000/1001 or 30/1).
 - (BOOL)sendPackedYUV:(CVPixelBufferRef)pixelBuffer;
 @property (nonatomic, readonly) uint64_t framesSent;
 - (int)connectionCount;

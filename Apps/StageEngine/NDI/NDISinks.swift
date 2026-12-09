@@ -5,10 +5,11 @@ import Foundation
 /// NDI output. It sends the same packed YUV frames as the SDI outputs, with no conversion.
 ///
 /// As a follower of a hardware output it is fed at that output's pace. On its own (`clocked`) NDI
-/// rate-limits the render loop to 59.94 fps.
+/// rate-limits the render loop to the output frame rate (59.94, 29.97 or 30 fps).
 final class NDIOutputSink: PacedOutputSink {
     let name: String
-    let frameRate: Double = 60000.0 / 1001.0
+    let frameRate: Double
+    let rate: OutputFrameRate
     let targetDepth = 4
     /// NDI has no output queue to measure, so it always reports a neutral level (no skips or repeats).
     var bufferedFrames: Int { targetDepth }
@@ -16,8 +17,12 @@ final class NDIOutputSink: PacedOutputSink {
 
     private let sender: NDISenderBridge
 
-    init(name: String, clocked: Bool) throws {
-        sender = try NDISenderBridge(name: name, clockVideo: clocked)
+    init(name: String, clocked: Bool, rate: OutputFrameRate = .default) throws {
+        self.rate = rate
+        frameRate = rate.framesPerSecond
+        sender = try NDISenderBridge(name: name, clockVideo: clocked,
+                                     frameRateNumerator: Int32(rate.timeScale),
+                                     frameRateDenominator: Int32(rate.frameDuration))
         self.name = "NDI \"\(name)\"" + (clocked ? " (clocked)" : "")
     }
 

@@ -16,6 +16,10 @@ public struct SpikeReport: CustomStringConvertible {
     public var renderErrors: Int
     /// Late frames in the render loop: (ms since measurement started, interval ms).
     public var renderLoopLate: [(atMs: Double, intervalMs: Double)] = []
+    /// Process physical footprint in bytes when the run ended (nil if it could not be read).
+    public var memoryFootprint: UInt64?
+    /// `OutputSupervisor.healthLine()` for runs with paced outputs (empty otherwise).
+    public var health: String = ""
 
     public var description: String {
         func f(_ v: Double) -> String { String(format: "%.3f", v) }
@@ -29,6 +33,7 @@ public struct SpikeReport: CustomStringConvertible {
         gpu        : mean=\(f(gpuMeanMs))ms max=\(f(gpuMaxMs))ms
         cpu encode : mean=\(f(encodeMeanMs))ms max=\(f(encodeMaxMs))ms
         skipped ticks=\(skippedTicks) video underruns=\(videoUnderruns) render errors=\(renderErrors)
+        memory     : \(ProcessMemory.footprintDescription(memoryFootprint))\(health.isEmpty ? "" : "\nhealth     : \(health)")
         late render-loop frames (first 15 of \(renderLoopLate.count)):
         \(lateLines.isEmpty ? "  none" : lateLines)
         """
@@ -49,6 +54,8 @@ public final class SpikeRunner: @unchecked Sendable {
     private var followerRepeats: [Int]
     private let targetFPS: Double
     private let maxInFlight = 3
+    /// Paced output plus followers (nil when the output is not paced: the software timer drives the loop).
+    private let supervisor: OutputSupervisor?
 
     private let renderLoopTiming: FrameTimingLogger
     private let gpuStats = RunningStats()
@@ -68,7 +75,8 @@ public final class SpikeRunner: @unchecked Sendable {
 
     /// Use any frame source (a file, an NDI input, ...).
     public init(source: FrameSource, output: OutputSink, followers: [PacedOutputSink] = [],
-                width: Int = 1920, height: Int = 1080, targetFPS: Double = 60) throws {
+                width: Int = 1920, height: Int = 1080, targetFPS: Double = 60,
+                overload: OverloadOptions = OverloadOptions()) throws {
         let compositor = try Compositor(width: width, height: height, outputFormat: output.preferredFormat)
         for follower in followers where follower.preferredFormat != output.preferredFormat {
             throw CompositorError.pipelineFailed("All outputs must use the same pixel format for now.")
@@ -81,9 +89,20 @@ public final class SpikeRunner: @unchecked Sendable {
         self.followers = followers
         self.followerSkips = Array(repeating: 0, count: followers.count)
         self.followerRepeats = Array(repeating: 0, count: followers.count)
-        self.targetFPS = targetFPS
-        self.renderLoopTiming = FrameTimingLogger(targetFPS: targetFPS)
+        // A paced output sets the loop's rate (59.94, 29.97 or 30); `targetFPS` only applies to the software timer.
+        let loopFPS = (output as? PacedOutputSink)?.frameRate ?? targetFPS
+        self.targetFPS = loopFPS
+        self.renderLoopTiming = FrameTimingLogger(targetFPS: loopFPS)
+        if let paced = output as? PacedOutputSink {
+            let all = [paced] + followers
+            supervisor = OutputSupervisor(sinks: all, labels: all.map { $0.name }, options: overload)
+        } else {
+            supervisor = nil
+        }
     }
+
+    /// Every monitored output's health, for the UI (empty when the output is not paced).
+    public func healthStatuses() -> [OutputHealthStatus] { supervisor?.statuses() ?? [] }
 
     /// Run for `seconds` of measurement, after an unmeasured `warmup`, then stop and return the
     /// timing report. Blocks the calling thread.
@@ -102,21 +121,11 @@ public final class SpikeRunner: @unchecked Sendable {
         if let paced = output as? PacedOutputSink {
             let frameDuration = 1.0 / paced.frameRate
             let thread = Thread { [self] in
-                RealtimeThread.promoteCurrentThread()
+                RealtimeThread.promoteCurrentThread(periodMs: frameDuration * 1000.0)
                 var n = 0
                 while !stopRequested() {
-                    guard paced.waitForRoom(timeoutMs: 100) else { continue }
-                    // One frame at a time: wait until the previous one has reached the card.
-                    if inFlightCount() > 0 {
-                        Thread.sleep(forTimeInterval: 0.0005)
-                        continue
-                    }
-                    if renderFrame(at: Double(n) * frameDuration) {
-                        renderLoopTiming.recordFrame()
-                        n += 1
-                    } else {
-                        Thread.sleep(forTimeInterval: 0.001)
-                    }
+                    let step = autoreleasepool { pacedLoopIteration(frameNumber: &n, frameDuration: frameDuration) }
+                    if case .sleep(let seconds) = step { Thread.sleep(forTimeInterval: seconds) }
                 }
                 loopFinished.signal()
             }
@@ -150,6 +159,7 @@ public final class SpikeRunner: @unchecked Sendable {
             encodeStats.reset()
             (output as? PacedOutputSink)?.resetStatistics()
             for follower in followers { follower.resetStatistics() }
+            supervisor?.resetStatistics()
             lock.lock()
             skipped = 0
             errors = 0
@@ -164,7 +174,7 @@ public final class SpikeRunner: @unchecked Sendable {
                 let step = min(reportEvery, seconds - elapsed)
                 Thread.sleep(forTimeInterval: step)
                 elapsed += step
-                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(progressLines())") }
+                if elapsed < seconds { print("--- progress \(Int(elapsed)) s / \(Int(seconds)) s ---\n\(progressLines())\(supervisor.map { "\nhealth     : \($0.healthLine())" } ?? "")\n\(ProcessMemory.reportLine())") }
             }
         } else {
             Thread.sleep(forTimeInterval: seconds)
@@ -185,6 +195,8 @@ public final class SpikeRunner: @unchecked Sendable {
         }
 
         let status = progressLines(separator: "\n             ")
+        let health = supervisor?.healthLine() ?? ""
+        let footprint = ProcessMemory.physicalFootprint()
         for follower in followers { follower.stop() }
         output.stop()
         video.stop()
@@ -199,18 +211,23 @@ public final class SpikeRunner: @unchecked Sendable {
                            gpuMeanMs: gpu.mean, gpuMaxMs: gpu.max,
                            encodeMeanMs: encode.mean, encodeMaxMs: encode.max,
                            skippedTicks: skipped, videoUnderruns: video.underruns,
-                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents())
+                           renderErrors: errors, renderLoopLate: renderLoopTiming.lateEvents(),
+                           memoryFootprint: footprint, health: health)
     }
 
     /// One status line per hardware output (card counters, follower skips and repeats).
     private func progressLines(separator: String = "\n") -> String {
         var lines: [String] = []
-        if let paced = output as? PacedOutputSink { lines.append("[\(paced.name)] \(paced.statusSummary())") }
+        if let paced = output as? PacedOutputSink {
+            lines.append("[\(paced.name)] \(paced.statusSummary())")
+            for extra in paced.diagnosticLines() { lines.append("[\(paced.name)] \(extra)") }
+        }
         lock.lock()
         let skips = followerSkips, repeats = followerRepeats
         lock.unlock()
         for (i, follower) in followers.enumerated() {
             lines.append("[\(follower.name)] \(follower.statusSummary()) followerSkipped=\(skips[i]) followerRepeated=\(repeats[i])")
+            for extra in follower.diagnosticLines() { lines.append("[\(follower.name)] \(extra)") }
         }
         return lines.joined(separator: separator)
     }
@@ -235,9 +252,33 @@ public final class SpikeRunner: @unchecked Sendable {
         return stopFlag
     }
 
+    /// One pass of the paced render loop (see `OutputSupervisor` for how the pacing output is chosen).
+    /// Runs inside the loop's per-iteration autorelease pool.
+    private func pacedLoopIteration(frameNumber n: inout Int, frameDuration: Double) -> RenderLoopStep {
+        guard let supervisor else { return .sleep(0.001) }
+        let pacer: Int?
+        switch supervisor.waitForPacer() {
+        case .retry: return .next
+        case .sleep(let seconds): return .sleep(seconds)
+        case .render(let p): pacer = p
+        }
+        // One frame at a time: wait until the previous one has reached the card.
+        if inFlightCount() > 0 { return .sleep(0.0005) }
+        if renderFrame(at: Double(n) * frameDuration, pacer: pacer) {
+            renderLoopTiming.recordFrame()
+            supervisor.noteRendered(pacer: pacer)
+            n += 1
+            supervisor.check()
+            return .next
+        }
+        return .sleep(0.001)
+    }
+
     /// Render one frame for video time `t` and hand it to the output when the GPU finishes.
     /// Returns false (and renders nothing) when too many frames are already on the GPU.
-    private func renderFrame(at t: Double) -> Bool {
+    /// - Parameter pacer: on the paced path, the output that gave room (0 = `output`, 1... = followers);
+    ///   it gets the frame as is and every other paced output follows. The timer path passes 0.
+    private func renderFrame(at t: Double, pacer: Int? = 0) -> Bool {
         let started = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()
@@ -260,10 +301,23 @@ public final class SpikeRunner: @unchecked Sendable {
         do {
             try compositor.render(layers) { [self] frame, gpuMs in
                 gpuStats.add(gpuMs)
-                output.submit(frame)
+                if pacer == 0 {
+                    output.submit(frame)
+                } else if let paced = output as? PacedOutputSink {
+                    // The first output is overloaded or stalled: it follows like the others (not counted).
+                    let buffered = paced.bufferedFrames
+                    if buffered < (supervisor?.queueCeiling(forOutput: 0) ?? paced.targetDepth + 1) {
+                        paced.submit(frame)
+                        if buffered <= 1 && paced.targetDepth > 2 { paced.submit(frame) }
+                    }
+                }
                 for (i, follower) in followers.enumerated() {
+                    if pacer == i + 1 {
+                        follower.submit(frame)
+                        continue
+                    }
                     let buffered = follower.bufferedFrames
-                    if buffered >= follower.targetDepth + 1 {
+                    if buffered >= (supervisor?.queueCeiling(forOutput: i + 1) ?? follower.targetDepth + 1) {
                         lock.lock(); followerSkips[i] += 1; lock.unlock() // follower is ahead: drop
                     } else {
                         follower.submit(frame)

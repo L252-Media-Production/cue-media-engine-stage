@@ -614,6 +614,51 @@ struct FileMenuModel {
 }
 
 /// The status-bar "Engine" chip: neutral while every audio counter is 0, amber when any is above 0.
+/// The status bar's left side (decided 2026-12-09): one green dot, no text, while nothing is wrong; otherwise only
+/// the parts with a problem, each saying what is wrong. Engine and Outputs are the parts that can fail in v0.1 (IMAG
+/// and audio report no fault yet). Pure, so it is tested without the UI.
+struct StatusSummaryModel {
+    struct Problem: Equatable {
+        enum Severity: Equatable { case warning, fault }
+        let text: String
+        let severity: Severity
+        let help: String
+    }
+
+    let state: StageState
+
+    /// Not drawn: the healthy state is the green dot alone. VoiceOver reads this.
+    static let okLabel = "All systems OK"
+
+    var problems: [Problem] {
+        var list: [Problem] = []
+        let engine = EngineChipModel(counters: state.audio.counters)
+        if engine.isAlert {
+            list.append(Problem(text: "Engine · \(engine.tooltip)", severity: .warning,
+                                help: engine.tooltip + "\nClick for audio diagnostics"))
+        }
+        let outputs = OutputsStatusModel(state: state)
+        if let level = outputs.level, level != .ok {
+            list.append(Problem(text: outputs.text, severity: level == .offline ? .fault : .warning, help: outputs.tooltip))
+        }
+        return list
+    }
+
+    var isHealthy: Bool { problems.isEmpty }
+
+    /// The green item's tooltip: every part and its state.
+    var okHelp: String {
+        let outputs = OutputsStatusModel(state: state)
+        return [
+            "Engine: \(EngineChipModel(counters: state.audio.counters).tooltip)",
+            outputs.expected > 0 ? outputs.text : "Outputs: none assigned on this Mac",
+            "IMAG: not reported by the engine in v0.1",
+            "Audio: \(state.audio.transport.label)",
+            "Click for audio diagnostics",
+        ].joined(separator: "\n")
+    }
+}
+
 struct EngineChipModel {
     let counters: AudioCounters
 

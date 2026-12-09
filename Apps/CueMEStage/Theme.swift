@@ -31,6 +31,10 @@ struct ThemeTokens {
     var onWarning: Color
     /// Text on a live-red fill (the LIVE chip): `#fff` in `Main.dc.html` L85, both themes.
     var onLive: Color
+    /// Fill behind white LIVE text (the LIVE chip). Dark: a deeper red than `live`, so white text reaches 4.5:1.
+    var liveFill: Color
+    /// The accent when it is the colour of text (light: darker than `accent`, so small text reaches 4.5:1).
+    var accentText: Color
     /// A slide picture's placeholder background, top-left to bottom-right (`linear-gradient(135deg,#1c3a5e,#0d1b2e)`,
     /// `Main.dc.html` L123), both themes. Real slides will show their own background.
     var slideGradient: [Color] = [Color(hex: 0x1C3A5E), Color(hex: 0x0D1B2E)]
@@ -58,7 +62,9 @@ struct ThemeTokens {
         selection: Color(hex: 0x1F3A29),     // --sel
         onAccent: Color(hex: 0x0D0D0D),
         onWarning: Color(hex: 0x111111),
-        onLive: Color(hex: 0xFFFFFF)
+        onLive: Color(hex: 0xFFFFFF),
+        liveFill: Color(hex: 0xD63A31),     // white on it 4.7:1 (on --live it is 3.9:1)
+        accentText: Color(hex: 0x47C86E)
     )
 
     /// `Main.dc.html` L843; `editorStage` from SongEditor.dc.html. (`QuitDialog.dc.html` L37 has slightly different light --warn and --live; Main wins.)
@@ -79,6 +85,8 @@ struct ThemeTokens {
         onAccent: Color(hex: 0xFFFFFF),
         onWarning: Color(hex: 0x111111),
         onLive: Color(hex: 0xFFFFFF),
+        liveFill: Color(hex: 0xC4231C),     // --live already gives white 5.8:1
+        accentText: Color(hex: 0x126A32),   // 5.5:1 on --chrome (--accent is 4.1:1)
         editorStage: Color(hex: 0x9A9A96)
     )
 
@@ -90,6 +98,12 @@ struct ThemeTokens {
     static let spacingM: CGFloat = 12
     static let spacingL: CGFloat = 20
     static let radius: CGFloat = 6
+
+    /// The type scale (2026-12-09 critique): three sizes, nothing below `minTextSize`.
+    static let textSmall: CGFloat = 11
+    static let textBody: CGFloat = 13
+    static let textTitle: CGFloat = 15
+    static let minTextSize: CGFloat = 10
 
     /// The mockup's section label (`label`, Main.dc.html L845): mono 11, weight 600, letter-spacing .06em.
     static let labelTracking: CGFloat = 0.66

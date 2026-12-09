@@ -39,8 +39,8 @@ struct ServicePanel: View {
                     Spacer()
                     Button("+ New") { ui.showNewCollection = true }
                         .buttonStyle(.plain)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(theme.accent)
+                        .fontWeight(.medium)
+                        .foregroundStyle(theme.textPrimary)
                         .disabled(studio == nil)
                         .help("New collection (⇧⌘N)")
                         .accessibilityLabel("New collection")
@@ -237,7 +237,7 @@ private struct ServiceHeader: View {
                     .disabled(true)
                     .help(ServicePickerModel.activityHelp)
             } label: {
-                Text("+ Add ▾").fontWeight(.semibold).foregroundStyle(theme.accent)
+                Text("+ Add ▾").fontWeight(.medium).foregroundStyle(theme.textPrimary)
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
@@ -384,7 +384,7 @@ struct ServiceRowView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
                 Text(row.title)
-                    .font(.system(size: 13, weight: isSelected ? .bold : .semibold))
+                    .font(.system(size: ThemeTokens.textBody, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
                 if let sub = row.sub {
                     Text(sub)
@@ -419,23 +419,24 @@ struct ServiceRowView: View {
     private func color(_ tone: RowMetaTone) -> Color {
         switch tone {
         case .dim: theme.textSecondary
-        case .accent: theme.accent
+        case .accent: theme.textPrimary // green is kept for Next
         case .warning: theme.warning
         }
     }
 }
 
-/// "LIVE" in the body font, 9/700, padding 6×1, radius 4, white on --live (Main.dc.html L85).
+/// "LIVE" in the body font, 10/700 (the 10 pt floor), padding 6×1, radius 4, white on `liveFill` (4.7:1 in dark;
+/// Main.dc.html L85 had 9 pt on --live, 3.9:1).
 struct LiveChip: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
         Text("LIVE")
-            .font(.system(size: 9, weight: .bold))
+            .font(.system(size: ThemeTokens.minTextSize, weight: .bold))
             .foregroundStyle(theme.onLive)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
-            .background(theme.live, in: RoundedRectangle(cornerRadius: 4))
+            .background(theme.liveFill, in: RoundedRectangle(cornerRadius: 4))
             .fixedSize()
     }
 }

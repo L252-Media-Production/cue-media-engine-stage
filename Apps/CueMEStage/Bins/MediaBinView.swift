@@ -54,7 +54,7 @@ struct MediaBinView: View {
                     Button(MediaBinModel.addItems[1]) { chooseFiles() }
                     Button(MediaBinModel.addItems[2]) { ui.binDialog = .linkFolder(nil) }
                 } label: {
-                    Text("\(MediaBinModel.addTitle) ▾").fontWeight(.semibold).foregroundStyle(theme.accent)
+                    Text("\(MediaBinModel.addTitle) ▾").fontWeight(.medium).foregroundStyle(theme.textPrimary)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -125,7 +125,7 @@ struct MediaBinView: View {
                     Text(model.linkedHere ? MediaBinModel.linkedLabel : MediaBinModel.notHereLabel)
                 }
                 .font(.system(size: 11))
-                .foregroundStyle(model.linkedHere ? theme.accent : theme.warning)
+                .foregroundStyle(model.linkedHere ? theme.accentText : theme.warning)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(theme.selection, in: Capsule())
@@ -146,8 +146,8 @@ struct MediaBinView: View {
             if let folder = model.currentFolder, folder.linkedPath != nil, !model.isSearching {
                 Button(MediaBinModel.unlinkTitle) { studios.unlinkFolder(folder.id) }
                     .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.accent)
+                    .font(.system(size: ThemeTokens.textSmall, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
                     .help("Stop linking this folder. Its items stay; nothing on disk changes")
             }
         }
@@ -399,7 +399,7 @@ struct BinOverlayChip: View {
 
     var body: some View {
         Text(text)
-            .font(mono ? ThemeTokens.mono(9) : .system(size: 9, weight: .bold))
+            .font(mono ? ThemeTokens.mono(ThemeTokens.minTextSize) : .system(size: ThemeTokens.minTextSize, weight: .bold))
             .foregroundStyle(textColor)
             .padding(.horizontal, 5)
             .padding(.vertical, 1)

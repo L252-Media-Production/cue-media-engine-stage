@@ -111,9 +111,12 @@ private struct OutputPicker: View {
                 .disabled(ui.isModalOpen)
         } label: {
             HStack(spacing: ThemeTokens.spacingS) {
-                Circle().fill(status.map(theme.color) ?? theme.textSecondary).frame(width: 8, height: 8)
+                // LIVE is said once, by the chip; the dot is only for BLACK and TEST (amber), so it is not a third red.
+                if let status, status == .black || status == .test {
+                    Circle().fill(theme.color(status)).frame(width: 8, height: 8)
+                }
                 Text(screen?.name ?? "No output")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: ThemeTokens.textBody, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                 if let status { StatusTag(status: status) }
@@ -152,7 +155,8 @@ private struct StatusTag: View {
     }
 }
 
-/// The single 16:9 monitor (Main.dc.html L541): 2 pt border in the status colour, BLACK in amber on black.
+/// The single 16:9 monitor (Main.dc.html L541): 2 pt border, amber for BLACK and TEST, otherwise --line (LIVE is shown
+/// only by the picker's chip, decided 2026-12-09); BLACK in amber on black.
 private struct ColumnMonitor: View {
     let state: StageState
     let screen: ScreenState?
@@ -166,10 +170,14 @@ private struct ColumnMonitor: View {
             .clipShape(RoundedRectangle(cornerRadius: ThemeTokens.radius))
             .overlay(
                 RoundedRectangle(cornerRadius: ThemeTokens.radius)
-                    .stroke(status.map(theme.color) ?? theme.border, lineWidth: 2)
+                    .stroke(status.map(borderColor) ?? theme.border, lineWidth: 2)
             )
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Monitor: \(screen?.name ?? "no output")")
+    }
+
+    private func borderColor(_ status: MonitorStatus) -> Color {
+        status == .black || status == .test ? theme.color(status) : theme.border
     }
 
     @ViewBuilder private func content(_ status: MonitorStatus?) -> some View {
@@ -355,7 +363,7 @@ struct ScopeChip: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Text(title).font(.system(size: 12)).foregroundStyle(theme.textPrimary)
+                Text(title).font(.system(size: ThemeTokens.textSmall)).foregroundStyle(theme.textPrimary)
                     .lineLimit(1).truncationMode(.tail)
                 Text("▾").font(.system(size: 10)).foregroundStyle(theme.textSecondary)
             }
@@ -408,7 +416,9 @@ private struct SideTabsPanel: View {
                             ui: ui, send: send, delete: studios.deleteTimer)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // The Audio tab is as tall as its content (no empty box under it); Message and Timer fill the column.
+        .frame(maxWidth: .infinity, maxHeight: tab == .audio ? nil : .infinity, alignment: .top)
+        .fixedSize(horizontal: false, vertical: tab == .audio)
         .background(theme.background, in: RoundedRectangle(cornerRadius: 8))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 1))
@@ -436,12 +446,12 @@ private struct AudioCuePanel: View {
                     Circle().fill(transportColor).frame(width: 8, height: 8)
                     Text(audio.transport.label)
                 }
-                .font(.system(size: 12))
+                .font(.system(size: ThemeTokens.textSmall))
                 .foregroundStyle(theme.textSecondary)
                 .accessibilityElement(children: .combine)
             }
             Text(timecode(audio.position))
-                .font(ThemeTokens.mono(12))
+                .font(ThemeTokens.mono(ThemeTokens.textBody))
                 .foregroundStyle(theme.textSecondary)
                 .accessibilityLabel("Position \(timecode(audio.position))")
             HStack(spacing: ThemeTokens.spacingS) {
@@ -451,7 +461,7 @@ private struct AudioCuePanel: View {
                     .help("Previous track is not available in v0.1")
                     .accessibilityLabel("Previous track")
                 Button(audio.transport == .playing ? "❚❚ Pause" : "▶ Play") { toggle.command.map(send) }
-                    .buttonStyle(PanelButtonStyle(kind: .primary, width: 96, height: 36))
+                    .buttonStyle(PanelButtonStyle(kind: .secondary, width: 96, height: 36))
                     .disabled(toggle.command == nil)
                     .accessibilityLabel(toggle.title)
                 Button("■") { send(.stopAudio) }
@@ -468,7 +478,7 @@ private struct AudioCuePanel: View {
             .frame(maxWidth: .infinity)
             if let trigger = audio.nextTrigger {
                 Text("Next trigger at \(timecode(trigger.at))")
-                    .font(.system(size: 12))
+                    .font(.system(size: ThemeTokens.textSmall))
                     .foregroundStyle(theme.textSecondary)
             }
         }
@@ -528,7 +538,7 @@ struct PanelButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(style.font ?? .system(size: 13, weight: [.primary, .accentOutline].contains(style.kind) ? .bold : .regular))
+                .font(style.font ?? .system(size: ThemeTokens.textBody, weight: [.primary, .accentOutline].contains(style.kind) ? .semibold : .regular))
                 .lineLimit(1)
                 .foregroundStyle(foreground)
                 .padding(.horizontal, style.minWidth == nil ? 0 : 10)
@@ -545,7 +555,7 @@ struct PanelButtonStyle: ButtonStyle {
             case .secondary: theme.textPrimary
             case .primary: theme.onAccent
             case .hide: theme.live
-            case .accentOutline: theme.accent
+            case .accentOutline: theme.accentText
             case let .black(on): on ? theme.onWarning : theme.warning
             }
         }

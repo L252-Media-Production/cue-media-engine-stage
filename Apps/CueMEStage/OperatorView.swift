@@ -215,6 +215,7 @@ private struct SlideGrid: View {
 
     private func grid(item: Item, slides: [Slide]) -> some View {
         let live = state.primaryLive?.itemID == item.id ? state.primaryLive?.slideIndex : nil
+        let song = SlideGridHeaderModel(item: item, studio: studio).song
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: SlideGridLayout.groupSpacing) {
@@ -231,6 +232,7 @@ private struct SlideGrid: View {
                                     let index = group.firstIndex + offset
                                     SlideCard(number: index + 1, slide: slide, isLive: index == live,
                                               isSelected: focusedSlide == slide.id,
+                                              groupColor: song.flatMap { SongLyrics.group(of: slide.id, in: $0)?.color },
                                               edit: editAction(item: item, slide: slide)) {
                                         go(item, index)
                                     }
@@ -285,7 +287,7 @@ private struct SlideGridHeader: View {
     var body: some View {
         HStack(spacing: 10) {
             Text(model.title)
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: ThemeTokens.textTitle, weight: .semibold))
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
             ForEach(model.chips, id: \.self) { chip in
@@ -306,7 +308,7 @@ private struct SlideGridHeader: View {
                     Text(SlideGridHeaderModel.sendToTitle).fontWeight(.semibold).foregroundStyle(theme.textPrimary)
                     Text("▾").foregroundStyle(theme.textSecondary)
                 }
-                .font(.system(size: 12))
+                .font(.system(size: ThemeTokens.textBody))
                 .padding(.horizontal, 10)
                 .frame(height: 26)
                 .background(theme.surfaceRaised, in: RoundedRectangle(cornerRadius: ThemeTokens.radius))
@@ -320,8 +322,8 @@ private struct SlideGridHeader: View {
             if model.showsEdit {
                 Button("Edit ✎") { if let id = model.songID { editSong?(id, nil) } }
                     .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.accent)
+                    .font(.system(size: ThemeTokens.textBody, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
                     .disabled(editSong == nil || model.songID == nil)
                     .help("Open the Song editor (⌘E)")
                     .accessibilityLabel("Edit")
@@ -335,12 +337,15 @@ private struct SlideGridHeader: View {
 }
 
 /// One slide (Main.dc.html L121–L124): the picture first, then a footer with the label and the number in mono.
-/// LIVE: solid red border and a filled chip. Selected (keyboard focus): accent border. No "next" marking.
+/// LIVE: solid red border and a filled chip. Selected (keyboard focus): a border in the text colour (green is kept
+/// for Next). A song slide's footer is filled with its group colour. No "next" marking.
 private struct SlideCard: View {
     let number: Int
     let slide: Slide
     let isLive: Bool
     let isSelected: Bool
+    /// The song group's colour ("#RRGGBB"): the caption strip is filled with it. Nil: the neutral strip.
+    var groupColor: String? = nil
     /// Right-click > Edit…: the Song editor on this slide; nil when the item has no editor.
     var edit: (() -> Void)? = nil
     let action: () -> Void
@@ -353,7 +358,7 @@ private struct SlideCard: View {
                 VStack(spacing: 2) {
                     ForEach(Array(slide.lines.enumerated()), id: \.offset) { _, line in Text(line) }
                 }
-                .font(.system(size: 12))
+                .font(.system(size: ThemeTokens.textBody))
                 .lineSpacing(2)
                 .foregroundStyle(theme.slideText)
                 .multilineTextAlignment(.center)
@@ -368,12 +373,13 @@ private struct SlideCard: View {
                     Text(slide.label).lineLimit(1)
                     Spacer(minLength: 2)
                     if isLive { LiveChip() }
-                    Text("\(number)").font(ThemeTokens.mono(11))
+                    Text("\(number)").font(ThemeTokens.mono(ThemeTokens.textSmall))
                 }
-                .font(.system(size: 11))
-                .foregroundStyle(theme.textSecondary)
+                .font(.system(size: ThemeTokens.textSmall))
+                .foregroundStyle(footerText)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
+                .background(groupColor.map { Color(groupHex: $0) } ?? .clear)
             }
             .background(theme.surfaceRaised)
             .clipShape(RoundedRectangle(cornerRadius: ThemeTokens.radius))
@@ -396,9 +402,14 @@ private struct SlideCard: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    private var footerText: Color {
+        guard let groupColor else { return theme.textSecondary }
+        return GroupStrip.usesDarkText(groupColor) ? Color(hex: 0x111111) : theme.onGroup
+    }
+
     private var borderColor: Color {
         if isLive { return theme.live }
-        if isSelected { return theme.accent }
+        if isSelected { return theme.textPrimary }
         return hovering ? theme.textSecondary : theme.border
     }
 }
@@ -474,7 +485,7 @@ struct TabButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: ThemeTokens.textBody, weight: isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
                 .padding(.horizontal, fill ? 0 : 14)
                 .padding(.vertical, fill ? 9 : 7)
@@ -566,7 +577,9 @@ struct AudioDiagnosticsPanel: View {
 
 // MARK: Status
 
-/// The status bar (Main.dc.html L680): 28 pt, 12 pt dim text, 8 pt dots; Dropped and fps in mono on the right.
+/// The status bar (Main.dc.html L680): 28 pt, 11 pt dim text, 8 pt dots; Dropped and fps in mono on the right. While
+/// everything is healthy the left side is one green dot with no text; otherwise it lists only the parts with a problem
+/// (`StatusSummaryModel`, decided 2026-12-09).
 private struct StatusBar: View {
     let state: StageState
     let lastEvent: StageEvent?
@@ -586,61 +599,55 @@ private struct StatusBar: View {
                 .help("\(description). Click to turn it off")
                 .accessibilityLabel("Test pattern running: \(description)")
             }
-            let engine = EngineChipModel(counters: state.audio.counters)
+            let summary = StatusSummaryModel(state: state)
+            // One green item while healthy; otherwise only what has a problem (2026-12-09). Each opens the
+            // engine's audio diagnostics.
             Button { showDiagnostics.toggle() } label: {
-                StatusItem(text: "Engine", dot: engine.isAlert ? theme.warning : theme.ok)
+                HStack(spacing: ThemeTokens.spacingL) {
+                    if summary.isHealthy {
+                        // Only the green dot: no label (JC, 2026-12-09). The tooltip lists every part; VoiceOver reads
+                        // the label.
+                        Circle().fill(theme.ok).frame(width: 8, height: 8)
+                            .padding(4)
+                            .contentShape(Rectangle())
+                            .help(summary.okHelp)
+                            .accessibilityLabel(StatusSummaryModel.okLabel)
+                    } else {
+                        ForEach(summary.problems, id: \.text) { problem in
+                            StatusItem(text: problem.text, dot: problem.severity == .fault ? theme.danger : theme.warning)
+                                .foregroundStyle(theme.textPrimary)
+                                .help(problem.help)
+                        }
+                    }
+                }
             }
             .buttonStyle(.plain)
-            .help(engine.tooltip + "\nClick for audio diagnostics")
             .accessibilityHint("Shows the audio diagnostics")
             .popover(isPresented: $showDiagnostics, arrowEdge: .top) {
                 AudioDiagnosticsPanel(state: state, send: send)
                     .frame(width: 640, height: 200)
                     .modifier(Themed())
             }
-            StatusItem(text: outputs.text, dot: outputs.level.map(color) ?? theme.textSecondary)
-                .help(outputs.tooltip)
-            // No IMAG input state in StageState yet: the board's label with a dash.
-            StatusItem(text: "IMAG —", dot: theme.textSecondary)
-                .help("IMAG input: not reported by the engine in v0.1")
-            StatusItem(text: "Audio · \(state.audio.transport.label)", dot: audioColor)
-                .help("Audio transport")
             Spacer(minLength: 0)
             if case let .commandRejected(_, reason) = lastEvent {
                 Text("Refused: \(reason)").foregroundStyle(theme.warning).lineLimit(1)
             }
             Text("Dropped \(outputs.dropped)")
-                .font(ThemeTokens.mono(12))
+                .font(ThemeTokens.mono(ThemeTokens.textSmall))
                 .foregroundStyle(outputs.dropped > 0 ? theme.danger : theme.textSecondary)
                 .help("Dropped frames, all outputs")
                 .accessibilityLabel("Dropped frames: \(outputs.dropped)")
             // No frame rate in StageState yet.
             Text("— fps")
-                .font(ThemeTokens.mono(12))
+                .font(ThemeTokens.mono(ThemeTokens.textSmall))
                 .help("Output frame rate: not reported by the engine in v0.1")
                 .accessibilityLabel("Frame rate: not reported")
         }
-        .font(.system(size: 12))
+        .font(.system(size: ThemeTokens.textSmall))
         .foregroundStyle(theme.textSecondary)
         .padding(.horizontal, 14)
         .frame(height: OperatorLayout.statusBarHeight)
         .background(theme.surface) // --chrome (Main.dc.html L680)
-    }
-
-    private var audioColor: Color {
-        switch state.audio.transport {
-        case .stopped: theme.textSecondary
-        case .playing: theme.ok
-        case .paused, .fading: theme.warning
-        }
-    }
-
-    private func color(_ health: OutputStatus.Health) -> Color {
-        switch health {
-        case .ok: theme.ok
-        case .degraded: theme.warning
-        case .offline: theme.danger
-        }
     }
 }
 

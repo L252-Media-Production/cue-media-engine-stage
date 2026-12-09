@@ -58,8 +58,8 @@ struct AudioBinView: View {
                 BinSearchField(prompt: AudioBinModel.searchPrompt, text: $query)
                 Button(AudioBinModel.addTitle) { chooseFiles() }
                     .buttonStyle(.plain)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(theme.accent)
+                    .fontWeight(.medium)
+                    .foregroundStyle(theme.textPrimary)
                     .help("Add audio files (in place: nothing is copied)")
                     .accessibilityLabel("Add audio files")
             }
@@ -80,8 +80,8 @@ struct AudioBinView: View {
                     head(AudioBinModel.playlistsLabel) {
                         Button("+ New") {}
                             .buttonStyle(.plain)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(theme.accent)
+                            .font(.system(size: ThemeTokens.textSmall, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
                             .disabled(true)
                             .opacity(0.5)
                             .help(BinHelp.playlists)

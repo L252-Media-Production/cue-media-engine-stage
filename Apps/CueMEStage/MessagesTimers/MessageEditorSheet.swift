@@ -180,7 +180,7 @@ struct MessageEditorSheet: View {
                 ForEach(screens) { screen in
                     HStack(spacing: 10) {
                         Image(systemName: "checkmark")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: ThemeTokens.minTextSize, weight: .bold))
                             .foregroundStyle(theme.onAccent)
                             .frame(width: 16, height: 16)
                             .background(theme.accent, in: RoundedRectangle(cornerRadius: 4))

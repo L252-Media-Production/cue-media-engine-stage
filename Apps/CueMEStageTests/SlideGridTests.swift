@@ -52,4 +52,14 @@ final class SlideGridTests: XCTestCase {
         XCTAssertEqual(SlideGridLayout.columns, 4, "Main.dc.html L116")
         XCTAssertEqual(SlideGridLayout.spacing, 10)
     }
+
+    /// The song group colours on the slide card footers: white text only where it reaches 4.5:1.
+    func testGroupStripTextColour() {
+        let dark = SongLyrics.palette.filter(GroupStrip.usesDarkText)
+        XCTAssertEqual(dark, ["#9A8A1F", "#2F8F4A", "#2F8A8A"], "olive, green and teal are too light for white")
+        XCTAssertFalse(GroupStrip.usesDarkText("#1F5F9E"), "blue keeps white (6.6:1)")
+        XCTAssertFalse(GroupStrip.usesDarkText("not a colour"), "unreadable: white, like the grey fallback")
+        XCTAssertEqual(try XCTUnwrap(GroupStrip.luminance("#FFFFFF")), 1, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(GroupStrip.luminance("#000000")), 0, accuracy: 0.0001)
+    }
 }

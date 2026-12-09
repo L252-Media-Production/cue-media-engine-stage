@@ -376,7 +376,7 @@ private struct SlideCard: View {
                     Text("\(number)").font(ThemeTokens.mono(ThemeTokens.textSmall))
                 }
                 .font(.system(size: ThemeTokens.textSmall))
-                .foregroundStyle(groupColor == nil ? theme.textSecondary : theme.onGroup)
+                .foregroundStyle(footerText)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(groupColor.map { Color(groupHex: $0) } ?? .clear)
@@ -400,6 +400,11 @@ private struct SlideCard: View {
         .accessibilityLabel("Slide \(number), \(slide.label)")
         .accessibilityValue(isLive ? "Live" : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var footerText: Color {
+        guard let groupColor else { return theme.textSecondary }
+        return GroupStrip.usesDarkText(groupColor) ? Color(hex: 0x111111) : theme.onGroup
     }
 
     private var borderColor: Color {

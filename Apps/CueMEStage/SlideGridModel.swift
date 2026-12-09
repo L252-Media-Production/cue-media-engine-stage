@@ -13,6 +13,27 @@ enum SlideGridLayout {
     static let groupSpacing: CGFloat = 14
 }
 
+/// The coloured footer of a song slide card: white text where it reaches 4.5:1 on the group colour, otherwise dark
+/// text (the palette's olive, green and teal are too light for white). Pure, so it is tested without the UI.
+enum GroupStrip {
+    /// WCAG relative luminance of "#RRGGBB"; nil when unreadable.
+    static func luminance(_ hex: String) -> Double? {
+        let digits = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard digits.count == 6, let value = UInt32(digits, radix: 16) else { return nil }
+        func channel(_ shift: UInt32) -> Double {
+            let c = Double((value >> shift) & 0xFF) / 255
+            return c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    /// True when white on this colour is below 4.5:1, so the footer text is dark.
+    static func usesDarkText(_ hex: String) -> Bool {
+        guard let l = luminance(hex) else { return false }
+        return 1.05 / (l + 0.05) < 4.5
+    }
+}
+
 /// A titled block of slides (Main.dc.html L117–L119).
 struct SlideGroup: Equatable, Identifiable {
     var id: Int { firstIndex }

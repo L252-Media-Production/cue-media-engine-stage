@@ -8,7 +8,8 @@ operator screen, editor, sheet, menu and dialog the app is meant to have.
   The design doc `design-v0.md` in the Claude Project describes it (the repo copy is
   [../design-v0.md](../design-v0.md)).
 - **Snapshot in this repo:** [source/project/](source/project/) holds the board files and
-  `canvas.json` byte for byte, as of artifact version `1795369998-1dcd` (fetched 2026-11-22).
+  `canvas.json` byte for byte, as of artifact version `1795369998-1dcd` (fetched 2026-11-22), except
+  `Main.dc.html`, which matches version `1796786200-c56a` (2026-12-09, see below).
   The files load `support.js` and the artifact runtime, which are not copied, so they do not
   render on their own. Open the link to view them. Refresh the snapshot when the artifact changes.
 
@@ -20,6 +21,24 @@ design changed after the mockup was made.
 Known difference: the NEXT badge on slide cards and the NEXT monitor in the operator view
 were removed from the app on 2026-11-22 by the owner's decision (see design-v0.md, "Operator
 (run) view"). If a board, an older copy or a screenshot shows them, ignore it. **Do not restore them.**
+
+## Design critique, 2026-12-09
+
+The operator view boards (all drawn by `Main.dc.html`) and the app were changed together after a design review.
+Before and after: [critique-2026-12-09/](critique-2026-12-09/) (dark and light).
+
+- **One solid green action: Next** (and Go live in the Scripture tab). Pause is a secondary button; "+ New", "+ Add",
+  "+ Translation", "Edit ✎", menu links and the "→ Lobby TV" meta are in the text colour; selected chapter and
+  "per slide" use the `--sel` tint; the selected slide card's border is the text colour.
+- **Type:** three sizes (11 / 13 / 15), semibold (600) for titles, selected tabs and primary buttons, medium or regular
+  elsewhere. **Nothing below 10 pt** in the UI (slide miniatures excepted).
+- **Contrast:** the LIVE chip is white on `--livefill` (`#d63a31` dark, 4.7:1); green text in the light theme uses
+  `--acct` (`#126a32`, 5.5:1). App tokens: `liveFill`, `accentText`.
+- **Slide cards:** the footer is filled with the song group's colour; text is white, or `#111` where white is below
+  4.5:1 (olive, green, teal).
+- **Audio tab** is as tall as its content; the column's chrome shows below it.
+- **Status bar:** dots are grey while healthy and coloured only for a fault.
+- **Monitor:** LIVE is said once, by the output picker's chip. No red border and no red dot (BLACK and TEST keep amber).
 
 ## Reading the index
 

@@ -306,7 +306,7 @@ final class OperatorModelTests: XCTestCase {
         var summary = StatusSummaryModel(state: s)
         XCTAssertTrue(summary.isHealthy, "the sample rig is healthy")
         XCTAssertEqual(summary.problems, [])
-        XCTAssertEqual(StatusSummaryModel.okText, "All systems OK")
+        XCTAssertEqual(StatusSummaryModel.okLabel, "All systems OK", "VoiceOver only: the dot has no visible text")
         XCTAssertTrue(summary.okHelp.contains("Engine counters clean"), "the tooltip still lists every part")
 
         s.audio.counters = AudioCounters(droppedEnds: 2)

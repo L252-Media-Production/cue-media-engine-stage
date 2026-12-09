@@ -578,7 +578,7 @@ struct AudioDiagnosticsPanel: View {
 // MARK: Status
 
 /// The status bar (Main.dc.html L680): 28 pt, 11 pt dim text, 8 pt dots; Dropped and fps in mono on the right. While
-/// everything is healthy the left side is one green "All systems OK"; otherwise it lists only the parts with a problem
+/// everything is healthy the left side is one green dot with no text; otherwise it lists only the parts with a problem
 /// (`StatusSummaryModel`, decided 2026-12-09).
 private struct StatusBar: View {
     let state: StageState
@@ -605,8 +605,13 @@ private struct StatusBar: View {
             Button { showDiagnostics.toggle() } label: {
                 HStack(spacing: ThemeTokens.spacingL) {
                     if summary.isHealthy {
-                        StatusItem(text: StatusSummaryModel.okText, dot: theme.ok)
+                        // Only the green dot: no label (JC, 2026-12-09). The tooltip lists every part; VoiceOver reads
+                        // the label.
+                        Circle().fill(theme.ok).frame(width: 8, height: 8)
+                            .padding(4)
+                            .contentShape(Rectangle())
                             .help(summary.okHelp)
+                            .accessibilityLabel(StatusSummaryModel.okLabel)
                     } else {
                         ForEach(summary.problems, id: \.text) { problem in
                             StatusItem(text: problem.text, dot: problem.severity == .fault ? theme.danger : theme.warning)

@@ -614,7 +614,7 @@ struct FileMenuModel {
 }
 
 /// The status-bar "Engine" chip: neutral while every audio counter is 0, amber when any is above 0.
-/// The status bar's left side (decided 2026-12-09): one green "All systems OK" while nothing is wrong; otherwise only
+/// The status bar's left side (decided 2026-12-09): one green dot, no text, while nothing is wrong; otherwise only
 /// the parts with a problem, each saying what is wrong. Engine and Outputs are the parts that can fail in v0.1 (IMAG
 /// and audio report no fault yet). Pure, so it is tested without the UI.
 struct StatusSummaryModel {
@@ -627,7 +627,8 @@ struct StatusSummaryModel {
 
     let state: StageState
 
-    static let okText = "All systems OK"
+    /// Not drawn: the healthy state is the green dot alone. VoiceOver reads this.
+    static let okLabel = "All systems OK"
 
     var problems: [Problem] {
         var list: [Problem] = []
